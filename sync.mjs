@@ -7,9 +7,6 @@ if (typeof dns.setDefaultResultOrder === "function") {
   dns.setDefaultResultOrder("ipv4first");
 }
 
-// Allow UH Banner (:9350) connections even if intermediate SSL certs are incomplete
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-
 const BASE_ORIGIN = "https://www.sis.hawaii.edu:9350";
 const BASE_API = `${BASE_ORIGIN}/crseavail/api`;
 const LEGACY_AVAIL_URL = "https://www.sis.hawaii.edu/uhdad/avail.classes";
