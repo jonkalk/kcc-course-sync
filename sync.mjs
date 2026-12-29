@@ -3,7 +3,8 @@ import { GoogleAuth } from "google-auth-library";
 const BASE_ORIGIN = "https://www.sis.hawaii.edu:9350";
 const BASE_API = `${BASE_ORIGIN}/crseavail/api`;
 const CAMPUS_CODE = "KAU";
-const TARGET_SHEET_TAB = "Processed_Courses";
+const COURSES_TAB = "Processed_Courses";
+const PREREQS_TAB = "Section_Prereqs_Coreqs";
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
@@ -18,28 +19,26 @@ const KCC_SUBJECTS = [
   "SSCI", "SSM", "WELD"
 ];
 
-// Fallback Subject -> Division lookup if Banner divsCode is blank
-const SUBJECT_DIVISION_MAP = {
-  ACC: "BUS", BUS: "BUS", BLAW: "BUS", CULN: "BUS", ECON: "BUS", ENT: "BUS", HOST: "BUS", MGT: "BUS",
-  AMT: "TT", CARP: "TT", EIMT: "TT", ETRO: "TT", FENG: "TT", WELD: "TT",
-  NURS: "HLTH", HLTH: "HLTH", PH: "HLTH",
-  BIOL: "SM", BOT: "SM", CHEM: "SM", ICS: "SM", MARE: "SM", MATH: "SM", PHYL: "SM", PHYS: "SM", SCI: "SM", SSM: "SM",
-  ART: "LAH", CM: "LAH", ENG: "LAH", HAW: "LAH", HIST: "LAH", HWST: "LAH", MUS: "LAH", PHIL: "LAH", REL: "LAH", SP: "LAH",
-  ECED: "SS", HDFS: "SS", PSY: "SS", SOC: "SS", SSCI: "SS"
-};
-
-const OUTPUT_HEADERS = [
-  "Semester", "CRN", "Subject", "Course Number", "Section", "Division",
-  "Status", "Cross-List Info", "Credits", "Room/Location", "Days",
-  "Begin Time", "End Time", "Part of Term", "Section Start Date",
-  "Section End Date", "Current Total Enrollment", "Cross-List Total Enrollment",
-  "Total Seats Open", "Percent Full", "Primary Instructor First Name",
-  "Primary Instructor Last Name", "Second Instructor First Name",
-  "Second Instructor Last Name", "Third Instructor First Name",
-  "Third Instructor Last Name", "Course Prereq", "Course Coreq",
-  "Section Prereq", "Section Coreq", "Section Narrative", "Attributes"
+const COURSES_HEADERS = [
+  "Course_ID", "Semester", "Course_Category", "Division", "Building", "Room",
+  "Course", "Base_Course_List", "Course_Alpha", "Section", "CRN",
+  "Enrollment", "Open_Seats", "Percent_Full", "Credits", "Days",
+  "Start_Minutes", "End_Minutes", "Start_Time_Str", "End_Time_Str",
+  "Instructor", "Attributes", "CrossList_Key", "Part_Of_Term_Code",
+  "Section_Start_Date", "Section_End_Date", "Orig_Category", "Orig_Building",
+  "Orig_Room", "Orig_Start_Min", "Orig_End_Min", "Orig_Days",
+  "Orig_Instructor", "Is_Moved", "Is_Deleted"
 ];
 
+const PREREQS_HEADERS = [
+  "Semester", "Subject", "Course_Number", "Course", "CRN", "Relation",
+  "Requirement_Type", "Requirement", "Min_Grade_or_Status", "Logic_Group",
+  "Branch", "Details", "Source_Fields"
+];
+
+// ==============================================================================
+// 1. TERM & SEMESTER HELPERS
+// ==============================================================================
 function bannerTermToLabel(termCode) {
   const yr = Number(String(termCode).slice(0, 4));
   const suffix = String(termCode).slice(4);
@@ -49,7 +48,6 @@ function bannerTermToLabel(termCode) {
   return String(termCode);
 }
 
-// Canonicalize semester labels ("Spring 2027" and "S27" -> "202730") for safe matching
 function canonicalSemesterKey(label) {
   const s = String(label || "").trim();
   if (/^\d{6}$/.test(s)) return s;
@@ -79,25 +77,22 @@ function getCandidateTermCodes() {
     return process.env.TARGET_TERMS.split(",").map(s => s.trim()).filter(Boolean);
   }
 
-  // Generate current and upcoming Banner terms (unpublished future terms skip automatically)
   const now = new Date();
   const y = now.getFullYear();
   const m = now.getMonth() + 1;
   const d = now.getDate();
 
   const candidates = [];
-  // Spring y ends mid-May
   if (m < 5 || (m === 5 && d <= 18)) candidates.push(`${y}30`);
-  // Summer y ends mid-August
   if (m < 8 || (m === 8 && d <= 18)) candidates.push(`${y}40`);
-  // Fall y (Banner code (y+1)10) ends mid-December
   if (m < 12 || (m === 12 && d <= 18)) candidates.push(`${y + 1}10`);
-  // Next academic year terms
   candidates.push(`${y + 1}30`, `${y + 1}40`, `${y + 2}10`);
-
   return candidates;
 }
 
+// ==============================================================================
+// 2. UH BANNER PORTAL FETCHERS
+// ==============================================================================
 function unwrapList(payload) {
   if (Array.isArray(payload)) return payload;
   if (payload && typeof payload === "object") {
@@ -150,64 +145,9 @@ async function fetchJson(endpoint, params) {
   const res = await fetch(url, { headers });
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(`${endpoint} (${params.termCode}/${params.subjectCode}) HTTP ${res.status}: ${errText.slice(0, 250)}`);
+    throw new Error(`${endpoint} (${params.termCode}/${params.subjectCode}) HTTP ${res.status}: ${errText.slice(0, 200)}`);
   }
   return res.json();
-}
-
-function splitInstructorName(rawName) {
-  const s = String(rawName || "").trim();
-  if (!s) return ["", ""];
-  if (s.includes(",")) {
-    const [last, first] = s.split(",").map(p => p.trim());
-    return [first || "", last || ""];
-  }
-  const parts = s.split(/\s+/);
-  if (parts.length === 1) return ["", parts[0]];
-  return [parts.slice(0, -1).join(" "), parts[parts.length - 1]];
-}
-
-function addUniqueInstructor(list, first, last, isPrimary = false) {
-  const f = String(first || "").trim();
-  const l = String(last || "").trim();
-  if (!f && !l) return;
-  const existing = list.find(i => i.first.toLowerCase() === f.toLowerCase() && i.last.toLowerCase() === l.toLowerCase());
-  if (existing) {
-    if (isPrimary) existing.isPrimary = true;
-    return;
-  }
-  list.push({ first: f, last: l, isPrimary: Boolean(isPrimary) });
-}
-
-function formatBannerTime(rawTime) {
-  const s = String(rawTime ?? "").trim();
-  if (!s) return "";
-  if (/[ap]m/i.test(s) || s.includes(":")) return s;
-  const digits = s.padStart(4, "0");
-  if (!/^\d{4}$/.test(digits)) return s;
-  const hh = Number(digits.slice(0, 2));
-  const mm = digits.slice(2, 4);
-  if (hh === 0 && mm === "00") return "";
-  const period = hh >= 12 ? "PM" : "AM";
-  const h12 = hh % 12 === 0 ? 12 : hh % 12;
-  return `${h12}:${mm} ${period}`;
-}
-
-function extractMeetingDays(m) {
-  const direct = m.days ?? m.meetingDays ?? m.daysOfWeek ?? "";
-  if (String(direct).trim()) return String(direct).trim();
-  return [m.sunDay, m.monDay, m.tueDay, m.wedDay, m.thuDay, m.friDay, m.satDay]
-    .map(v => String(v || "").trim())
-    .filter(Boolean)
-    .join("");
-}
-
-function extractReqLine(text, labelPattern) {
-  return String(text || "")
-    .split(/\r?\n/)
-    .map(l => l.trim())
-    .filter(l => labelPattern.test(l))
-    .join(" | ");
 }
 
 function indexByKey(arr, keyFn) {
@@ -221,7 +161,136 @@ function indexByKey(arr, keyFn) {
   return map;
 }
 
-async function fetchSubjectSectionObjects(termCode, subjectCode) {
+// ==============================================================================
+// 3. R-EQUIVALENT CLEANING & PARSING HELPERS
+// ==============================================================================
+function cleanTimeStr(raw) {
+  if (raw === null || raw === undefined) return null;
+  let s = String(raw).trim().toUpperCase();
+  if (!s || ["TBA", "ONLINE", "ARR", "NA", "NAN", "NONE"].includes(s)) return null;
+
+  s = s.replace(/([0-9])([AP])$/, "$1 $2M");
+  s = s.replace(/([0-9])([AP]M)$/, "$1 $2");
+  s = s.replace(/\s+/g, " ").trim();
+
+  if (/^\d{3}(\s*[AP]M)?$/.test(s)) {
+    s = s.replace(/^(\d)(\d{2})/, "0$1:$2");
+  } else if (/^\d{4}(\s*[AP]M)?$/.test(s)) {
+    s = s.replace(/^(\d{2})(\d{2})/, "$1:$2");
+  }
+  return s;
+}
+
+function parseTimesColumn(cleanTimes) {
+  // Matches R's parse_time_to_dt logic including column-level 24-hour check
+  const parsed = cleanTimes.map(t => {
+    if (!t) return null;
+    const m = t.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*([AP]M)?$/i);
+    if (!m) return null;
+    let hrs = Number(m[1]);
+    const mins = Number(m[2]);
+    const ampm = m[3] ? m[3].toUpperCase() : "";
+    const hasLeadingZero = /^0\d:/.test(t);
+
+    if (ampm === "PM" && hrs < 12) hrs += 12;
+    if (ampm === "AM" && hrs === 12) hrs = 0;
+
+    return { hrs, mins, hasAmPm: Boolean(ampm), hasLeadingZero };
+  });
+
+  const is24HrCol = parsed.some(p => p && p.hrs >= 13);
+
+  return parsed.map(p => {
+    if (!p) return null;
+    let { hrs, mins, hasAmPm, hasLeadingZero } = p;
+    if (!hasAmPm && !hasLeadingZero && !is24HrCol && hrs >= 1 && hrs <= 6) {
+      hrs += 12;
+    }
+    if (hrs === 0 && mins === 0) return null;
+    const totalMinutes = hrs * 60 + mins;
+    const period = hrs >= 12 ? "PM" : "AM";
+    const h12 = hrs % 12 === 0 ? 12 : hrs % 12;
+    const timeStr = `${h12}:${String(mins).padStart(2, "0")} ${period}`;
+    return { totalMinutes, timeStr };
+  });
+}
+
+function parseBannerDate(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || ["NA", "NAN", "TBA", "NONE"].includes(s.toUpperCase())) return "";
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const mdy = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+  if (mdy) {
+    const yr = mdy[3].length === 2 ? `20${mdy[3]}` : mdy[3];
+    return `${yr}-${mdy[1].padStart(2, "0")}-${mdy[2].padStart(2, "0")}`;
+  }
+  const d = new Date(s);
+  if (!Number.isNaN(d.getTime())) {
+    return d.toISOString().slice(0, 10);
+  }
+  return "";
+}
+
+function formatInstructorLastFirst(first, last) {
+  const f = String(first || "").trim();
+  const l = String(last || "").trim();
+  if (!f || f === "NA" || f === "NaN") return l && l !== "NA" ? l : "";
+  if (!l || l === "NA" || l === "NaN") return f;
+  return `${l}, ${f}`;
+}
+
+function addUniqueInstructor(list, first, last, isPrimary = false) {
+  const formatted = formatInstructorLastFirst(first, last);
+  if (!formatted || formatted === "TBA") return;
+  const existing = list.find(i => i.name.toLowerCase() === formatted.toLowerCase());
+  if (existing) {
+    if (isPrimary) existing.isPrimary = true;
+    return;
+  }
+  list.push({ name: formatted, isPrimary: Boolean(isPrimary) });
+}
+
+function extractMeetingDays(m) {
+  const direct = m.days ?? m.meetingDays ?? m.daysOfWeek ?? "";
+  if (String(direct).trim()) return String(direct).trim();
+  return [m.sunDay, m.monDay, m.tueDay, m.wedDay, m.thuDay, m.friDay, m.satDay]
+    .map(v => String(v || "").trim())
+    .filter(Boolean)
+    .join("");
+}
+
+function normalizeDivision(rawDiv) {
+  const d = String(rawDiv || "").trim();
+  if (!d) return "Unassigned";
+  if (d === "BE") return "BED";
+  if (d === "MS") return "SAM";
+  if (d === "LH") return "LAH";
+  if (d === "HE") return "HED";
+  if (d === "STAF") return "STSU";
+  return d;
+}
+
+function stripTrailingCampus6(numStr) {
+  const s = String(numStr || "").trim().toUpperCase();
+  if (/6$/.test(s) && s.length >= 3) return s.replace(/6$/, "");
+  return s;
+}
+
+function normCourseCode(codeStr, strip6 = false) {
+  const s = String(codeStr || "").trim().toUpperCase().replace(/\s+/g, " ");
+  const m = s.match(/^([A-Z]{2,5})\s*(\d+[A-Z]*)$/);
+  if (m) {
+    const subj = m[1];
+    const num = strip6 ? stripTrailingCampus6(m[2]) : m[2];
+    return `${subj} ${num}`;
+  }
+  return s;
+}
+
+// ==============================================================================
+// 4. FETCH RAW BANNER SUBJECT DATA & EXPAND TO MEETING-LEVEL ROWS
+// ==============================================================================
+async function fetchSubjectRawRows(termCode, subjectCode) {
   const params = { termCode, subjectCode, campusCode: CAMPUS_CODE };
   const [
     rawBase,
@@ -260,6 +329,7 @@ async function fetchSubjectSectionObjects(termCode, subjectCode) {
   const getCrsKey = r =>
     `${r.ssbsectSubjCode ?? r.subjCode ?? r.scbcrseSubjCode ?? subjectCode}-${r.ssbsectCrseNumb ?? r.crseNumb ?? r.scbcrseCrseNumb ?? ""}`;
 
+  // Group base-section rows by CRN (collects primary + secondary SIRASGN instructors)
   const sectionsByCrn = new Map();
   for (const row of baseSections) {
     const crn = getCrn(row);
@@ -288,33 +358,34 @@ async function fetchSubjectSectionObjects(termCode, subjectCode) {
   const courseDescByCode = indexByKey(courseDesc, getCrsKey);
 
   const semLabel = bannerTermToLabel(termCode);
-  const objects = [];
+  const rawMeetingRows = [];
 
   for (const [crn, { primary: sec, instructors }] of sectionsByCrn.entries()) {
-    const subj = String(sec.ssbsectSubjCode ?? sec.subjCode ?? subjectCode).trim();
-    const crseNum = String(sec.ssbsectCrseNumb ?? sec.crseNumb ?? "").trim();
-    const baseCourseAlias = String(sec.scrcalsCrseAlias ?? crseNum).trim();
+    const ssts = String(sec.ssbsectSstsCode ?? "A").trim().toUpperCase();
+    if (ssts.includes("CANCEL") || ssts === "C") continue;
+
+    const subj = String(sec.ssbsectSubjCode ?? sec.subjCode ?? subjectCode).trim().toUpperCase();
+    const rawCrseNum = String(sec.ssbsectCrseNumb ?? sec.crseNumb ?? "").trim().toUpperCase();
+    const courseNum = stripTrailingCampus6(rawCrseNum);
     const section = String(sec.ssbsectSeqNumb ?? sec.seqNumb ?? "").trim();
 
-    const cKey = `${subj}-${crseNum}`;
+    const cKey = `${subj}-${rawCrseNum}`;
     const cMeta = (courseByCrn.get(crn) || courseByCode.get(cKey) || [])[0] || {};
     const cDescMeta = (courseDescByCrn.get(crn) || courseDescByCode.get(cKey) || [])[0] || {};
 
-    const division = String(cMeta.divsCode ?? SUBJECT_DIVISION_MAP[subj] ?? "").trim();
-    const ssts = String(sec.ssbsectSstsCode ?? "A").trim().toUpperCase();
-    const status = ssts === "A" ? "Active" : ssts;
+    const division = normalizeDivision(cMeta.divsCode);
 
     const cnt = (countsByCrn.get(crn) || [])[0] || {};
-    const enrolled = Number(cnt.enrl ?? cnt.enrolled ?? 0);
+    const currEnroll = Number(cnt.enrl ?? cnt.enrolled ?? 0);
     const openSeats = Number(cnt.seatsAvail ?? cnt.openSeats ?? 0);
-    const maxCap = Number(cnt.maxEnrl ?? cnt.maxEnrollment ?? (enrolled + openSeats));
-    const pctFull = maxCap > 0 ? Math.round((enrolled / maxCap) * 100) : 0;
+    const maxCap = Number(cnt.maxEnrl ?? cnt.maxEnrollment ?? (currEnroll + openSeats));
+    const pctFull = maxCap > 0 ? Math.round((currEnroll / maxCap) * 100) : 0;
 
     const mtgList = (meetingsByCrn.get(crn) || []).sort(
       (a, b) => Number(a.meetNo ?? 0) - Number(b.meetNo ?? 0)
     );
 
-    // Also inspect meetings records for any secondary/co-instructors
+    // Inspect meeting records for any additional co-instructors
     for (const m of mtgList) {
       if (m.spridenFirstName || m.spridenLastName) {
         addUniqueInstructor(
@@ -328,43 +399,35 @@ async function fetchSubjectSectionObjects(termCode, subjectCode) {
       for (const inst of list) {
         if (!inst) continue;
         if (typeof inst === "object") {
-          const [f, l] = inst.firstName || inst.lastName
-            ? [inst.firstName, inst.lastName]
-            : splitInstructorName(inst.fullName);
-          addUniqueInstructor(instructors, f, l, Boolean(inst.isPrimary));
+          addUniqueInstructor(instructors, inst.firstName, inst.lastName, Boolean(inst.isPrimary));
         } else {
-          const [f, l] = splitInstructorName(inst);
-          addUniqueInstructor(instructors, f, l, false);
+          const s = String(inst).trim();
+          if (s && s !== "TBA") {
+            if (s.includes(",")) {
+              const [l, f] = s.split(",").map(p => p.trim());
+              addUniqueInstructor(instructors, f, l, false);
+            } else {
+              const parts = s.split(/\s+/);
+              addUniqueInstructor(instructors, parts.slice(0, -1).join(" "), parts[parts.length - 1], false);
+            }
+          }
         }
       }
     }
 
     instructors.sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary));
+    const instructorStr = instructors.length > 0
+      ? instructors.map(i => i.name).join(" | ")
+      : "TBA";
 
-    const rooms = [...new Set(
-      mtgList
-        .map(m => [m.bldgCode ?? m.building, m.roomCode ?? m.room].filter(Boolean).join(" ").trim())
-        .filter(Boolean)
-    )].join(" / ");
-
-    const days = mtgList.map(extractMeetingDays).filter(Boolean).join(" / ");
-    const beginTime = formatBannerTime(mtgList[0]?.beginTime ?? mtgList[0]?.startTime ?? "");
-    const endTime = formatBannerTime(mtgList[0]?.endTime ?? "");
-
-    const ptrm = String(cnt.ptrmCode ?? sec.ssbsectPtrmCode ?? "").trim();
+    const ptrm = String(cnt.ptrmCode ?? sec.ssbsectPtrmCode ?? "").trim().toUpperCase();
     const ptrmInfo = (ptrmByCode.get(ptrm) || [])[0] || {};
-    const startDate = String(mtgList[0]?.startDate ?? sec.startDate ?? ptrmInfo.startDate ?? "").trim();
-    const endDate = String(mtgList[mtgList.length - 1]?.endDate ?? sec.endDate ?? ptrmInfo.endDate ?? "").trim();
 
-    const credits = Number(
-      mtgList[0]?.creditHrSess ?? cMeta.creditHrLow ?? sec.creditHours ?? 0
-    ) || "";
-
-    const attrs = [...new Set(
+    const attrsColon = [...new Set(
       (attribByCrn.get(crn) || [])
         .map(a => String(a.attrCode ?? a.code ?? "").trim())
         .filter(Boolean)
-    )].join(", ");
+    )].join(":");
 
     const narrative = [
       ...(descByCrn.get(crn) || []).map(d => d.textNarrative ?? d.description ?? d.text ?? ""),
@@ -372,83 +435,97 @@ async function fetchSubjectSectionObjects(termCode, subjectCode) {
     ].filter(Boolean).join(" | ");
 
     const courseCatalogDesc = String(cDescMeta.textNarrative ?? cDescMeta.description ?? cDescMeta.prerequisites ?? "");
-    const secPrereq = extractReqLine(narrative, /^prereq(?:uisite)?s?\s*:/i);
-    const secCoreq = extractReqLine(narrative, /^coreq(?:uisite)?s?\s*:/i);
-    const crsPrereq = extractReqLine(courseCatalogDesc, /^prereq(?:uisite)?s?\s*:/i) || String(cMeta.prereqText ?? "");
-    const crsCoreq = extractReqLine(courseCatalogDesc, /^coreq(?:uisite)?s?\s*:/i) || String(cMeta.coreqText ?? "");
 
-    objects.push({
-      termCode,
-      semLabel,
-      crn,
-      subj,
-      crseNum,
-      baseCourseAlias,
-      section,
-      division,
-      status,
-      explicitXlstGroup: String(sec.ssbsectXlstGroup ?? cnt.xlstGroup ?? "").trim(),
-      explicitXlstEnrl: cnt.xlstEnrl ?? cnt.xlstEnrolled ?? "",
-      credits,
-      rooms: rooms || "TBA",
-      days: days || "TBA",
-      beginTime,
-      endTime,
-      ptrm,
-      startDate,
-      endDate,
-      enrolled,
-      openSeats,
-      maxCap,
-      pctFull,
-      instructors,
-      crsPrereq,
-      crsCoreq,
-      secPrereq,
-      secCoreq,
-      narrative,
-      attrs
-    });
+    const effectiveMeetings = mtgList.length > 0 ? mtgList : [{}];
+
+    for (const m of effectiveMeetings) {
+      const roomLoc = [m.bldgCode ?? m.building, m.roomCode ?? m.room]
+        .filter(Boolean)
+        .join(" ")
+        .trim() || "TBA";
+      const days = extractMeetingDays(m) || "TBA";
+      const beginTime = String(m.beginTime ?? m.startTime ?? "").trim();
+      const endTime = String(m.endTime ?? "").trim();
+      const startDate = parseBannerDate(m.startDate ?? sec.startDate ?? ptrmInfo.startDate ?? "");
+      const endDate = parseBannerDate(m.endDate ?? sec.endDate ?? ptrmInfo.endDate ?? "");
+      const credits = Number(m.creditHrSess ?? cMeta.creditHrLow ?? sec.creditHours ?? 0) || 0;
+
+      rawMeetingRows.push({
+        termCode,
+        Semester: semLabel,
+        CRN: crn,
+        Course_Name: subj,
+        Course_Num: courseNum,
+        Base_Course: `${subj} ${courseNum}`,
+        Section: section,
+        Division: division,
+        Cross_List_Info: String(sec.ssbsectXlstGroup ?? cnt.xlstGroup ?? "").trim(),
+        Xlist_Enroll: Number(cnt.xlstEnrl ?? cnt.xlstEnrolled ?? 0) || 0,
+        Credits: credits,
+        Room_Loc: roomLoc,
+        Days: days,
+        Begin_Time: beginTime,
+        End_Time: endTime,
+        Part_Of_Term_Code: ptrm,
+        Section_Start_Date: startDate,
+        Section_End_Date: endDate,
+        Curr_Enroll: currEnroll,
+        Open_Seats: openSeats,
+        Max_Cap: maxCap,
+        Pct_Full: pctFull,
+        Instructor: instructorStr,
+        Instructor_Count: instructors.length,
+        Attributes: attrsColon,
+        Section_Narr: narrative,
+        Course_Catalog_Desc: courseCatalogDesc,
+        Course_Prereq: String(cMeta.prereqText ?? "").trim(),
+        Course_Coreq: String(cMeta.coreqText ?? "").trim(),
+        Section_Prereq: String(sec.sectionPrereq ?? "").trim(),
+        Section_Coreq: String(sec.sectionCoreq ?? "").trim()
+      });
+    }
   }
 
-  return objects;
+  return rawMeetingRows;
 }
 
-// Reconstruct cross-listed course clusters within a single semester
-function reconstructCrossListsForTerm(termSections) {
-  const n = termSections.length;
-  const parent = Array.from({ length: n }, (_, i) => i);
-  const find = i => (parent[i] === i ? i : (parent[i] = find(parent[i])));
-  const union = (a, b) => {
-    const ra = find(a);
-    const rb = find(b);
-    if (ra !== rb) parent[rb] = ra;
+// ==============================================================================
+// 5. CROSS-LIST RECONSTRUCTION & R-EXACT UNION-FIND KEYS
+// ==============================================================================
+function reconstructCrossListsAndKeys(rows) {
+  const n = rows.length;
+  if (n === 0) return;
+
+  // Step A: Reconstruct Cross_List_Info & Xlist_Enroll across distinct CRNs in the same semester
+  const uniqueCrnRows = [];
+  const seenCrns = new Set();
+  for (const r of rows) {
+    if (!seenCrns.has(r.CRN)) {
+      seenCrns.add(r.CRN);
+      uniqueCrnRows.push(r);
+    }
+  }
+
+  const m = uniqueCrnRows.length;
+  const cParent = Array.from({ length: m }, (_, i) => i);
+  const cFind = i => (cParent[i] === i ? i : (cParent[i] = cFind(cParent[i])));
+  const cUnion = (a, b) => {
+    const ra = cFind(a);
+    const rb = cFind(b);
+    if (ra !== rb) cParent[rb] = ra;
   };
 
   const crnToIdx = new Map();
   const courseToIndices = new Map();
-  termSections.forEach((sec, idx) => {
-    crnToIdx.set(sec.crn, idx);
-    for (const code of new Set([`${sec.subj} ${sec.crseNum}`, `${sec.subj} ${sec.baseCourseAlias}`])) {
-      if (!courseToIndices.has(code)) courseToIndices.set(code, []);
-      courseToIndices.get(code).push(idx);
-    }
+  uniqueCrnRows.forEach((sec, idx) => {
+    crnToIdx.set(sec.CRN, idx);
+    if (!courseToIndices.has(sec.Base_Course)) courseToIndices.set(sec.Base_Course, []);
+    courseToIndices.get(sec.Base_Course).push(idx);
   });
 
-  // 1. Explicit cross-list group code if present
-  const byExplicitGroup = new Map();
-  termSections.forEach((sec, idx) => {
-    if (!sec.explicitXlstGroup) return;
-    if (!byExplicitGroup.has(sec.explicitXlstGroup)) byExplicitGroup.set(sec.explicitXlstGroup, []);
-    byExplicitGroup.get(sec.explicitXlstGroup).push(idx);
-  });
-  for (const group of byExplicitGroup.values()) {
-    for (let i = 1; i < group.length; i++) union(group[0], group[i]);
-  }
-
-  // 2. Narrative cross-list mentions ("cross-listed with HWST 270" or same-course dual format)
-  termSections.forEach((sec, idx) => {
-    const narr = sec.narrative;
+  // 1. Narrative cross-list mentions ("cross-listed with HWST 270", etc.)
+  uniqueCrnRows.forEach((sec, idx) => {
+    const narr = sec.Section_Narr;
     if (!/cross[\s-]?list/i.test(narr)) return;
 
     const xlSentences = narr
@@ -456,39 +533,35 @@ function reconstructCrossListsForTerm(termSections) {
       .filter(s => /cross[\s-]?list/i.test(s))
       .join(" ");
 
-    // Match referenced CRNs (5-digit numbers)
-    for (const m of xlSentences.matchAll(/\b(\d{5})\b/g)) {
-      const targetIdx = crnToIdx.get(m[1]);
-      if (targetIdx !== undefined && targetIdx !== idx) union(idx, targetIdx);
+    for (const match of xlSentences.matchAll(/\b(\d{5})\b/g)) {
+      const targetIdx = crnToIdx.get(match[1]);
+      if (targetIdx !== undefined && targetIdx !== idx) cUnion(idx, targetIdx);
     }
 
-    // Match referenced Subject + Course Number (e.g., "HWST 270" or "ACC 132")
-    for (const m of xlSentences.matchAll(/\b([A-Z]{2,5})\s+(\d{3}[A-Z0-9]?)\b/g)) {
-      const code = `${m[1]} ${m[2]}`;
+    for (const match of xlSentences.matchAll(/\b([A-Z]{2,5})\s+(\d{2,3}[A-Z0-9]?)\b/g)) {
+      const code = `${match[1]} ${stripTrailingCampus6(match[2])}`;
       const candidates = courseToIndices.get(code) || [];
       for (const cIdx of candidates) {
         if (cIdx === idx) continue;
-        const other = termSections[cIdx];
-        const sameInst =
-          sec.instructors[0]?.last &&
-          sec.instructors[0].last.toLowerCase() === other.instructors[0]?.last?.toLowerCase();
+        const other = uniqueCrnRows[cIdx];
+        const sameInst = sec.Instructor !== "TBA" && sec.Instructor === other.Instructor;
         const sharedSeatPool =
-          sec.maxCap > 0 &&
-          sec.maxCap === other.maxCap &&
-          sec.openSeats === other.openSeats &&
-          sec.enrolled + sec.openSeats < sec.maxCap;
+          sec.Max_Cap > 0 &&
+          sec.Max_Cap === other.Max_Cap &&
+          sec.Open_Seats === other.Open_Seats &&
+          sec.Curr_Enroll + sec.Open_Seats < sec.Max_Cap;
         if (sameInst || sharedSeatPool || candidates.length === 1) {
-          union(idx, cIdx);
+          cUnion(idx, cIdx);
         }
       }
     }
   });
 
-  // 3. Banner shared-cap signature: enrl + seatsAvail < maxEnrl with matching maxCap, openSeats, & instructor/time
+  // 2. Banner shared-cap signature: enrl + seatsAvail < maxEnrl with matching ptrm, maxCap, openSeats
   const poolBuckets = new Map();
-  termSections.forEach((sec, idx) => {
-    if (sec.maxCap > 0 && sec.enrolled + sec.openSeats < sec.maxCap) {
-      const key = `${sec.ptrm}||${sec.maxCap}||${sec.openSeats}`;
+  uniqueCrnRows.forEach((sec, idx) => {
+    if (sec.Max_Cap > 0 && sec.Curr_Enroll + sec.Open_Seats < sec.Max_Cap) {
+      const key = `${sec.Part_Of_Term_Code}||${sec.Max_Cap}||${sec.Open_Seats}`;
       if (!poolBuckets.has(key)) poolBuckets.set(key, []);
       poolBuckets.get(key).push(idx);
     }
@@ -498,99 +571,872 @@ function reconstructCrossListsForTerm(termSections) {
     if (bucket.length < 2) continue;
     for (let i = 0; i < bucket.length; i++) {
       for (let j = i + 1; j < bucket.length; j++) {
-        const a = termSections[bucket[i]];
-        const b = termSections[bucket[j]];
-        const sameInst =
-          a.instructors[0]?.last &&
-          a.instructors[0].last.toLowerCase() === b.instructors[0]?.last?.toLowerCase();
+        const a = uniqueCrnRows[bucket[i]];
+        const b = uniqueCrnRows[bucket[j]];
+        const sameInst = a.Instructor !== "TBA" && a.Instructor === b.Instructor;
         const sameTimedSlot =
-          a.beginTime &&
-          a.beginTime === b.beginTime &&
-          a.endTime === b.endTime &&
-          a.days === b.days;
+          a.Begin_Time &&
+          a.Begin_Time === b.Begin_Time &&
+          a.End_Time === b.End_Time &&
+          a.Days === b.Days;
         const exactSumMatch =
-          bucket.length === 2 && a.enrolled + b.enrolled === a.maxCap - a.openSeats;
+          bucket.length === 2 && a.Curr_Enroll + b.Curr_Enroll === a.Max_Cap - a.Open_Seats;
 
-        if ((sameInst && (sameTimedSlot || a.rooms === "ONLINE" || b.rooms === "ONLINE")) || exactSumMatch) {
-          union(bucket[i], bucket[j]);
+        if ((sameInst && (sameTimedSlot || a.Room_Loc === "ONLINE" || b.Room_Loc === "ONLINE")) || exactSumMatch) {
+          cUnion(bucket[i], bucket[j]);
         }
       }
     }
   }
 
-  // Build final cross-list labels and combined enrollments per cluster
   const clusters = new Map();
-  termSections.forEach((_, idx) => {
-    const root = find(idx);
+  uniqueCrnRows.forEach((_, idx) => {
+    const root = cFind(idx);
     if (!clusters.has(root)) clusters.set(root, []);
     clusters.get(root).push(idx);
   });
 
+  const xlByCrn = new Map();
   let xlCounter = 1;
   for (const indices of clusters.values()) {
     if (indices.length < 2) continue;
-    indices.sort((a, b) => termSections[a].crn.localeCompare(termSections[b].crn));
-
-    const code = termSections[indices[0]].explicitXlstGroup || `XL${String(xlCounter++).padStart(2, "0")}`;
-    const partnerSummary = indices
+    indices.sort((a, b) => uniqueCrnRows[a].CRN.localeCompare(uniqueCrnRows[b].CRN));
+    const tag = `XL${String(xlCounter++).padStart(2, "0")}`;
+    const summary = indices
       .map(i => {
-        const s = termSections[i];
-        return `${s.subj} ${s.baseCourseAlias}-${s.section} [${s.crn}]`;
+        const s = uniqueCrnRows[i];
+        return `${s.Base_Course} [${s.CRN}]`;
       })
       .join(" / ");
-    const combinedEnrl = indices.reduce((sum, i) => sum + termSections[i].enrolled, 0);
+    const combinedEnrl = indices.reduce((sum, i) => sum + uniqueCrnRows[i].Curr_Enroll, 0);
 
     for (const i of indices) {
-      termSections[i].crossListInfo = `${code}: ${partnerSummary}`;
-      termSections[i].crossListTotalEnrl = combinedEnrl;
+      xlByCrn.set(uniqueCrnRows[i].CRN, {
+        info: `${tag}: ${summary}`,
+        totalEnrl: combinedEnrl
+      });
     }
+  }
+
+  for (const r of rows) {
+    const xl = xlByCrn.get(r.CRN);
+    if (xl) {
+      if (!r.Cross_List_Info) r.Cross_List_Info = xl.info;
+      if (!r.Xlist_Enroll) r.Xlist_Enroll = xl.totalEnrl;
+    }
+  }
+
+  // Step B: Exact R compute_crosslist_keys Union-Find across all meeting rows
+  const parent = Array.from({ length: n }, (_, i) => i);
+  const findRoot = i => {
+    const path = [];
+    while (parent[i] !== i) {
+      path.push(i);
+      i = parent[i];
+    }
+    for (const node of path) parent[node] = i;
+    return i;
+  };
+  const unionNodes = (i, j) => {
+    const ri = findRoot(i);
+    const rj = findRoot(j);
+    if (ri !== rj) parent[ri] = rj;
+  };
+
+  const invalidXl = new Set(["", "NA", "N/A", "NONE", "0", "NAN"]);
+  const xInfoUpper = rows.map(r => {
+    const up = String(r.Cross_List_Info || "").trim().toUpperCase();
+    return invalidXl.has(up) ? "" : up;
+  });
+
+  // Group identical CRNs
+  const crnGroups = new Map();
+  const crnLookup = new Map();
+  rows.forEach((r, idx) => {
+    if (!r.CRN || r.CRN === "N/A") return;
+    if (!crnGroups.has(r.CRN)) crnGroups.set(r.CRN, []);
+    crnGroups.get(r.CRN).push(idx);
+    crnLookup.set(r.CRN, idx);
+  });
+  for (const idxs of crnGroups.values()) {
+    for (let k = 1; k < idxs.length; k++) unionNodes(idxs[0], idxs[k]);
+  }
+
+  // Group identical Cross_List_Info tags & referenced CRNs / Base_Courses
+  const xlTagGroups = new Map();
+  const baseLookup = new Map();
+  rows.forEach((r, idx) => {
+    const bUp = r.Base_Course.toUpperCase();
+    if (bUp.length >= 4) {
+      if (!baseLookup.has(bUp)) baseLookup.set(bUp, []);
+      baseLookup.get(bUp).push(idx);
+    }
+    if (xInfoUpper[idx]) {
+      if (!xlTagGroups.has(xInfoUpper[idx])) xlTagGroups.set(xInfoUpper[idx], []);
+      xlTagGroups.get(xInfoUpper[idx]).push(idx);
+    }
+  });
+
+  for (const idxs of xlTagGroups.values()) {
+    for (let k = 1; k < idxs.length; k++) unionNodes(idxs[0], idxs[k]);
+  }
+
+  rows.forEach((_, idx) => {
+    const xi = xInfoUpper[idx];
+    if (!xi) return;
+    for (const m of xi.matchAll(/\b\d{4,5}\b/g)) {
+      const mRow = crnLookup.get(m[0]);
+      if (mRow !== undefined && mRow !== idx) unionNodes(idx, mRow);
+    }
+    for (const [bCourse, targetRows] of baseLookup.entries()) {
+      if (xi.includes(bCourse)) {
+        for (const rBase of targetRows) {
+          if (idx !== rBase) unionNodes(idx, rBase);
+        }
+      }
+    }
+  });
+
+  // Group simultaneous same-room meetings when at least one row has Cross_List_Info
+  const simulGroups = new Map();
+  rows.forEach((r, idx) => {
+    if (r.Start_Minutes === null || r.End_Minutes === null || !r.bldg_raw || !r.room_raw) return;
+    const key = `${r.Semester}||${r.bldg_raw}||${r.room_raw}||${r.Days}||${r.Start_Minutes}||${r.End_Minutes}`;
+    if (!simulGroups.has(key)) simulGroups.set(key, []);
+    simulGroups.get(key).push(idx);
+  });
+
+  for (const idxs of simulGroups.values()) {
+    if (idxs.length > 1 && idxs.some(i => xInfoUpper[i] !== "")) {
+      for (let k = 1; k < idxs.length; k++) unionNodes(idxs[0], idxs[k]);
+    }
+  }
+
+  rows.forEach((r, idx) => {
+    const root = findRoot(idx) + 1; // 1-based index matching R
+    r.CrossList_Key = `COURSE_GROUP_${root}`;
+  });
+}
+
+// ==============================================================================
+// 6. R-EQUIVALENT COURSE CATEGORIZATION & OFFERING AGGREGATION
+// ==============================================================================
+function processTermCourses(rawRows) {
+  if (rawRows.length === 0) return [];
+
+  // 1. Backfill full-term dates for Part_Of_Term_Code in ["1", "KAU"]
+  const validStarts = rawRows.map(r => r.Section_Start_Date).filter(Boolean).sort();
+  const validEnds = rawRows.map(r => r.Section_End_Date).filter(Boolean).sort();
+  const termMinDate = validStarts[0] || "";
+  const termMaxDate = validEnds[validEnds.length - 1] || "";
+
+  for (const r of rawRows) {
+    if (!r.Section_Start_Date && ["1", "KAU"].includes(r.Part_Of_Term_Code) && termMinDate) {
+      r.Section_Start_Date = termMinDate;
+    }
+    if (!r.Section_End_Date && ["1", "KAU"].includes(r.Part_Of_Term_Code) && termMaxDate) {
+      r.Section_End_Date = termMaxDate;
+    }
+  }
+
+  // 2. Parse Begin_Time & End_Time across the column
+  const beginParsed = parseTimesColumn(rawRows.map(r => cleanTimeStr(r.Begin_Time)));
+  const endParsed = parseTimesColumn(rawRows.map(r => cleanTimeStr(r.End_Time)));
+
+  const ecHsCodes = ["WHS", "KAPHS", "KAUHS", "KANUCS", "KAWAIK"];
+  const ecRegex = new RegExp(`(${ecHsCodes.join("|")})`);
+
+  // Count distinct sections per Base_Course for Course_Single formatting
+  const sectionsPerCourse = new Map();
+  for (const r of rawRows) {
+    if (!sectionsPerCourse.has(r.Base_Course)) sectionsPerCourse.set(r.Base_Course, new Set());
+    if (r.Section) sectionsPerCourse.get(r.Base_Course).add(r.Section);
+  }
+
+  const enriched = [];
+  for (let i = 0; i < rawRows.length; i++) {
+    const r = rawRows[i];
+    const bTime = beginParsed[i];
+    const eTime = endParsed[i];
+
+    const hasValidTimes =
+      bTime !== null &&
+      eTime !== null &&
+      !/TBA|ONLINE|ARR/i.test(r.Begin_Time) &&
+      r.Days.trim() !== "" &&
+      !/ASYNC/i.test(r.Days);
+
+    let roomLocUpper = r.Room_Loc.trim().toUpperCase()
+      .replace(/\bWAIMEA\b/g, "WHS")
+      .replace(/\bKAPAA\b/g, "KAPHS")
+      .replace(/\bKAUAI\b/g, "KAUHS");
+
+    const beginUpper = r.Begin_Time.trim().toUpperCase();
+    const hsMatch = roomLocUpper.match(ecRegex);
+    const isEarlyCollege = Boolean(hsMatch);
+    const isEcWww = isEarlyCollege && /WWW|ONLINE/.test(roomLocUpper);
+
+    const isOnlineKcc =
+      !isEarlyCollege &&
+      (/ONLINE|WWW|SYNC|ASYNC/.test(roomLocUpper) ||
+        /ONLINE|WWW/.test(beginUpper) ||
+        ["ONLINE", "WWW", "SYNC", "ASYNC", "OFF CAMPUS", "DUE"].includes(roomLocUpper));
+
+    let courseCategory = "FTF KCC";
+    if (isEarlyCollege && isEcWww && !hasValidTimes) courseCategory = "EC Async";
+    else if (isEarlyCollege) courseCategory = "EC Timed";
+    else if (isOnlineKcc && hasValidTimes) courseCategory = "Online Sync";
+    else if (isOnlineKcc) courseCategory = "Online Async";
+    else if (!hasValidTimes) courseCategory = "TBA";
+
+    // Parse raw building and room
+    const roomClean = r.Room_Loc.trim();
+    let bldgRaw = roomClean;
+    let roomRaw = roomClean;
+    if (["TBA", "TBA TBA", "TBA-TBA", "TBA/TBA"].includes(roomLocUpper)) {
+      bldgRaw = "TBA";
+      roomRaw = "TBA";
+    } else if (roomClean.includes(" ")) {
+      const idx = roomClean.indexOf(" ");
+      bldgRaw = roomClean.slice(0, idx);
+      roomRaw = roomClean.slice(idx + 1);
+    } else if (roomClean.includes("-")) {
+      const idx = roomClean.indexOf("-");
+      bldgRaw = roomClean.slice(0, idx);
+      roomRaw = roomClean.slice(idx + 1);
+    } else if (/^[A-Za-z]+/.test(roomClean)) {
+      bldgRaw = roomClean.match(/^[A-Za-z]+/)[0];
+    }
+
+    bldgRaw = bldgRaw.trim().toUpperCase()
+      .replace(/\bWAIMEA\b/g, "WHS")
+      .replace(/\bKAPAA\b/g, "KAPHS")
+      .replace(/\bKAUAI\b/g, "KAUHS");
+    roomRaw = roomRaw.trim().toUpperCase();
+
+    const matchedHs = hsMatch ? hsMatch[1] : "";
+    const courseAlpha = r.Course_Name.trim() || "OTHER";
+
+    let building = bldgRaw;
+    let room = roomRaw;
+    if (courseCategory === "Online Sync" || courseCategory === "Online Async") {
+      building = r.Division;
+      room = courseAlpha;
+    } else if (courseCategory === "EC Async") {
+      building = `${matchedHs} WWW`;
+      room = matchedHs;
+    } else if (courseCategory === "EC Timed" && /WWW|ONLINE/.test(roomLocUpper)) {
+      building = `${matchedHs} WWW`;
+      room = courseAlpha;
+    } else if (courseCategory === "EC Timed") {
+      building = matchedHs;
+      room = roomRaw && roomRaw !== bldgRaw ? roomRaw : courseAlpha;
+    }
+
+    const excludeSet = new Set(["NA", "NONE", "ARR"]);
+    if (!building || !room || excludeSet.has(building) || excludeSet.has(room)) continue;
+
+    const hasMultiSec = (sectionsPerCourse.get(r.Base_Course)?.size || 0) > 1;
+    const courseSingle = hasMultiSec && r.Section ? `${r.Base_Course} (${r.Section})` : r.Base_Course;
+
+    enriched.push({
+      ...r,
+      bldg_raw: bldgRaw,
+      room_raw: roomRaw,
+      Building: building,
+      Room: room,
+      Course_Alpha: courseAlpha,
+      Course_Category: courseCategory,
+      Course_Single: courseSingle,
+      Start_Minutes: hasValidTimes ? bTime.totalMinutes : null,
+      End_Minutes: hasValidTimes ? eTime.totalMinutes : null,
+      Start_Time_Str: hasValidTimes ? bTime.timeStr : "",
+      End_Time_Str: hasValidTimes ? eTime.timeStr : ""
+    });
+  }
+
+  // 3. Reconstruct cross-lists and assign Union-Find CrossList_Key
+  reconstructCrossListsAndKeys(enriched);
+
+  // 4. Aggregate by (Semester, CrossList_Key, Building, Room, Days, Start_Minutes, End_Minutes)
+  const grouped = new Map();
+  for (const r of enriched) {
+    const gKey = [
+      r.Semester,
+      r.CrossList_Key,
+      r.Building,
+      r.Room,
+      r.Days,
+      r.Start_Minutes ?? "NA",
+      r.End_Minutes ?? "NA"
+    ].join("||");
+
+    if (!grouped.has(gKey)) grouped.set(gKey, []);
+    grouped.get(gKey).push(r);
+  }
+
+  const aggregated = [];
+  for (const items of grouped.values()) {
+    const first = items[0];
+    const uniqueCourses = [...new Set(items.map(i => i.Course_Single).filter(Boolean))];
+    const uniqueBaseCourses = [...new Set(items.map(i => i.Base_Course).filter(Boolean))];
+    const uniqueAlphas = [...new Set(items.map(i => i.Course_Alpha).filter(Boolean))];
+    const uniqueSections = [...new Set(items.map(i => i.Section).filter(Boolean))];
+    const uniqueCrns = [...new Set(items.map(i => i.CRN).filter(c => c && c !== "N/A"))];
+
+    // Enrollment: max positive Xlist_Enroll if present, else sum of max enrollment per distinct CRN
+    const xlPos = items.map(i => i.Xlist_Enroll).filter(v => v > 0);
+    let enrollment = 0;
+    if (xlPos.length > 0) {
+      enrollment = Math.round(Math.max(...xlPos));
+    } else {
+      const enrlByCrn = new Map();
+      for (const it of items) {
+        const prev = enrlByCrn.get(it.CRN) ?? -Infinity;
+        if (it.Curr_Enroll > prev) enrlByCrn.set(it.CRN, it.Curr_Enroll);
+      }
+      enrollment = Math.round([...enrlByCrn.values()].reduce((s, v) => s + v, 0));
+    }
+
+    // Open_Seats: sum across distinct CRNs
+    const openByCrn = new Map();
+    for (const it of items) {
+      if (!openByCrn.has(it.CRN)) openByCrn.set(it.CRN, it.Open_Seats);
+    }
+    const openSeats = Math.round([...openByCrn.values()].reduce((s, v) => s + v, 0));
+
+    // Percent_Full: mean across distinct CRNs (rounded integer)
+    const pctByCrn = new Map();
+    for (const it of items) {
+      if (!pctByCrn.has(it.CRN)) pctByCrn.set(it.CRN, it.Pct_Full);
+    }
+    const pctVals = [...pctByCrn.values()];
+    const percentFull = pctVals.length > 0
+      ? Math.round(pctVals.reduce((s, v) => s + v, 0) / pctVals.length)
+      : 0;
+
+    const credits = Math.max(0, ...items.map(i => i.Credits || 0));
+
+    const allAttrs = [...new Set(
+      items.flatMap(i => String(i.Attributes || "").split(/[:;,]/).map(s => s.trim())).filter(Boolean)
+    )];
+    const attributes = allAttrs.join(":");
+
+    const allInsts = [...new Set(
+      items.flatMap(i => String(i.Instructor || "").split(" | ").map(s => s.trim())).filter(s => s && s !== "TBA" && s !== "NA")
+    )];
+    const instructor = allInsts.length > 0 ? allInsts.join(" | ") : "TBA";
+
+    const pots = [...new Set(items.map(i => i.Part_Of_Term_Code).filter(Boolean))];
+    const starts = items.map(i => i.Section_Start_Date).filter(Boolean).sort();
+    const ends = items.map(i => i.Section_End_Date).filter(Boolean).sort();
+
+    aggregated.push({
+      Semester: first.Semester,
+      Course_Category: first.Course_Category,
+      Division: first.Division,
+      Building: first.Building,
+      Room: first.Room,
+      Course: uniqueCourses.join(" | "),
+      Base_Course_List: uniqueBaseCourses.join(" | "),
+      Course_Alpha: uniqueAlphas.join(" / "),
+      Section: uniqueSections.join(", "),
+      CRN: uniqueCrns.length > 0 ? uniqueCrns.join(" / ") : "N/A",
+      Enrollment: enrollment,
+      Open_Seats: openSeats,
+      Percent_Full: percentFull,
+      Credits: credits,
+      Days: first.Days || "",
+      Start_Minutes: first.Start_Minutes,
+      End_Minutes: first.End_Minutes,
+      Start_Time_Str: first.Start_Time_Str,
+      End_Time_Str: first.End_Time_Str,
+      Instructor: instructor,
+      Attributes: attributes,
+      CrossList_Key: first.CrossList_Key,
+      Part_Of_Term_Code: pots.join(" / "),
+      Section_Start_Date: starts[0] || "",
+      Section_End_Date: ends[ends.length - 1] || "",
+      Orig_Category: first.Course_Category,
+      Orig_Building: first.Building,
+      Orig_Room: first.Room,
+      Orig_Start_Min: first.Start_Minutes,
+      Orig_End_Min: first.End_Minutes,
+      Orig_Days: first.Days || "",
+      Orig_Instructor: instructor,
+      Is_Moved: false,
+      Is_Deleted: false
+    });
+  }
+
+  // Sort identically to R: Semester, Course_Category, Building, Room, Start_Minutes, Course
+  aggregated.sort((a, b) => {
+    return (
+      a.Semester.localeCompare(b.Semester) ||
+      a.Course_Category.localeCompare(b.Course_Category) ||
+      a.Building.localeCompare(b.Building) ||
+      a.Room.localeCompare(b.Room) ||
+      (a.Start_Minutes ?? 99999) - (b.Start_Minutes ?? 99999) ||
+      a.Course.localeCompare(b.Course)
+    );
+  });
+
+  return aggregated;
+}
+
+// ==============================================================================
+// 7. R-EQUIVALENT PREREQUISITES & COREQUISITES PARSER
+// ==============================================================================
+const PREREQ_STOP_PREFIXES = new Set([
+  "ROOM", "LRC", "WEEK", "HTTP", "HTTPS", "CRN", "IDAP", "RAM", "TB", "GB", "ZOOM",
+  "ON", "IN", "AT", "BY", "TO", "FOR", "OF", "OR", "AND", "AS", "IS", "BE", "NO", "UP",
+  "PER", "VIA", "DAY", "DAYS", "HRS", "MIN", "MAX", "SEC", "PART", "TERM", "FALL",
+  "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "SEPT", "OCT", "NOV", "DEC"
+]);
+
+function extractNarrCourses(snippet, validSubjects) {
+  const upper = String(snippet || "").toUpperCase();
+  const matches = [...upper.matchAll(/\b([A-Z]{2,5})\s*(\d{2,3}[A-Z]*)\b(?![/:]\d)/g)];
+  const out = [];
+  for (const m of matches) {
+    const subj = m[1];
+    if (PREREQ_STOP_PREFIXES.has(subj)) continue;
+    if (validSubjects.size > 0 && !validSubjects.has(subj)) continue;
+    out.push(normCourseCode(`${subj} ${m[2]}`, false));
+  }
+  return out;
+}
+
+function extractNarrativeClauses(narrRaw, validSubjects) {
+  const txt = String(narrRaw || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  if (!txt) return [];
+
+  const items = [];
+  const addItem = (rel, rtype, req, status, det, orPrev) => {
+    items.push({
+      Relation: rel,
+      Requirement_Type: rtype,
+      Requirement: req,
+      Min_Grade_or_Status: status,
+      Details: det,
+      Or_With_Prev: orPrev,
+      Source: "Section Narrative"
+    });
+  };
+
+  if (/Special Approval;\s*Instructor Approval/i.test(txt)) {
+    addItem("Prereq", "Special prereq", "Special prereq", "Special requirement",
+      "Special Approval (Study Abroad Exchange Partner Institution)", false);
+    addItem("Prereq", "Instructor approval", "Instructor approval", "Approval required",
+      "Instructor Approval", false);
+  }
+
+  // Extract Prereq block
+  if (/\bPrereq(?:uisite)?s?:/i.test(txt)) {
+    let preBlock = txt.replace(/^.*?\bPrereq(?:uisite)?s?:\s*/i, "");
+    preBlock = preBlock.replace(
+      /\s*(?:Co-?req(?:uisite)?(?:\(s\))?:|Recommended prep:|Textbook [Cc]ost:|Course Theme:|This\s+(?:class|course|section|module)|ACCELERATED CLASS|Class location:|Students MUST|Email\s|For more information).*$/i,
+      ""
+    );
+    preBlock = preBlock.replace(/\(http[^)]+\)/g, "");
+    preBlock = preBlock.replace(
+      /\.\s+(?!(?:or|and|qualif|placement|concurrent|minimum|grade|complet|accept|approv|department|instructor|if you are repeating)\b).*$/i,
+      ""
+    ).trim();
+
+    if (/If you are repeating this course, student must get advisor approval/i.test(txt)) {
+      addItem("Prereq", "Special prereq", "Special prereq", "Special requirement",
+        "Advisor approval required if repeating course", false);
+    }
+
+    const sents = preBlock.split(/\.\s+|;\s*/);
+    for (const sRaw of sents) {
+      const sent = sRaw.replace(/\.$/, "").trim();
+      if (!sent) continue;
+
+      const startsOr = /^or\s+/i.test(sent);
+      let sentBody = sent.replace(/^or\s+/i, "").trim();
+
+      if (/ENT and MGT courses/i.test(sentBody)) {
+        addItem("Prereq", "Special prereq", "Special prereq", "C or higher", sentBody, startsOr);
+        continue;
+      }
+      if (/(?:program major|Culinary Arts major|Acceptance into .* program)/i.test(sentBody)) {
+        addItem("Prereq", "Program admission", "Program admission", "Program admission required", sentBody, startsOr);
+        continue;
+      }
+      if (/^Department approval$/i.test(sentBody)) {
+        addItem("Prereq", "Department approval", "Department approval", "Approval required", sentBody, startsOr);
+        continue;
+      }
+      if (/^(?:Approval of instructor|Instructor approval)$/i.test(sentBody)) {
+        addItem("Prereq", "Instructor approval", "Instructor approval", "Approval required", sentBody, startsOr);
+        continue;
+      }
+
+      let hasOrInst = false;
+      let instDetail = "";
+      const instTail = sentBody.match(/\s+or\s+(approval of instructor|automotive industry work experience with instructor's approval)$/i);
+      if (instTail) {
+        hasOrInst = true;
+        instDetail = instTail[1];
+        sentBody = sentBody.slice(0, instTail.index).trim();
+      }
+
+      let hasOrMp = false;
+      if (/(?:;|\s)\s*or\s+acceptable math placement$/i.test(sentBody)) {
+        hasOrMp = true;
+        sentBody = sentBody.replace(/(?:;|\s)\s*or\s+acceptable math placement$/i, "").trim();
+      }
+
+      if (/^(?:Acceptable|Appropriate)\s+(?:math\s+)?placement(?:\s+score)?$/i.test(sentBody)) {
+        const reqLbl = sentBody.charAt(0).toUpperCase() + sentBody.slice(1);
+        addItem("Prereq", "Qualification / Placement", reqLbl, "Qualified / Placement", "", startsOr);
+        continue;
+      }
+
+      if (/Qualif/i.test(sentBody)) {
+        if (/Concurrent enrollment in MATH 75X or qualified for MATH 82X/i.test(sentBody)) {
+          addItem("Prereq", "Course", "MATH 75X", "Concurrent", "", false);
+          addItem("Prereq", "Qualification / Placement", "Qualified for MATH 82X", "Qualified / Placement", "", true);
+          continue;
+        }
+        const mQualCourse = sentBody.match(/^Qualified for ([A-Z]{2,5}\s*\d+[A-Z]*)\s+or\s+'[A-Z]'\s+or\s+higher\s+in\s+(?:either\s+)?(.*)$/i);
+        if (mQualCourse) {
+          addItem("Prereq", "Qualification / Placement", `Qualified for ${normCourseCode(mQualCourse[1])}`, "Qualified / Placement", "", false);
+          for (const cCode of extractNarrCourses(mQualCourse[2], validSubjects)) {
+            addItem("Prereq", "Course", cCode, "C or higher", "", true);
+          }
+          continue;
+        }
+        if (/^Qualified for [A-Z]{2,5}\s*\d+[A-Z]*\s+and\s+[A-Z]{2,5}\s*\d+[A-Z]*$/i.test(sentBody)) {
+          for (const cCode of extractNarrCourses(sentBody, validSubjects)) {
+            addItem("Prereq", "Qualification / Placement", `Qualified for ${cCode}`, "Qualified / Placement", "", false);
+          }
+          continue;
+        }
+
+        const detStr = /placement instrument/i.test(sentBody) ? "KauaiCC placement instrument" : "";
+        const qClean = sentBody
+          .replace(/\s+per the KauaiCC placement instrument.*$/i, "")
+          .replace(/^Qualif(?:ied|ication) for\s+(?:either\s+)?/i, "")
+          .trim();
+        const qOpts = qClean.split(/\s+or\s+/i);
+        qOpts.forEach((opt, qIdx) => {
+          addItem(
+            "Prereq",
+            "Qualification / Placement",
+            `Qualified for ${normCourseCode(opt)}`,
+            "Qualified / Placement",
+            detStr,
+            qIdx > 0 || startsOr
+          );
+        });
+        if (hasOrInst) {
+          addItem("Prereq", "Instructor approval", "Instructor approval", "Approval required", instDetail, true);
+        }
+        continue;
+      }
+
+      const statusN = /concurrent(?:ly)?\s+enroll/i.test(sentBody) ? "C or higher / Concurrent" : "C or higher";
+      const cListStr = sentBody
+        .replace(/^"+[A-Z]"+|^'+[A-Z]'+\s+or\s+higher(?:\s+or\s+concurrent(?:ly)?\s+enroll(?:ment|ed))?\s+in\s+(?:both\s+|either\s+)?/i, "")
+        .replace(/^['"][A-Z]['"]\s+or\s+higher(?:\s+or\s+concurrent(?:ly)?\s+enroll(?:ment|ed))?\s+in\s+(?:both\s+|either\s+)?/i, "")
+        .trim();
+      const isOrCourses = /\bor\b/i.test(cListStr) && !/\band\b/i.test(cListStr);
+      const cCodes = extractNarrCourses(cListStr, validSubjects);
+
+      if (cCodes.length > 0) {
+        cCodes.forEach((cCode, cIdx) => {
+          addItem("Prereq", "Course", cCode, statusN, "", (cIdx > 0 && isOrCourses) || startsOr);
+        });
+      } else {
+        addItem("Prereq", "Special prereq", "Special prereq", "Special requirement", sentBody, startsOr);
+      }
+
+      if (hasOrMp) {
+        addItem("Prereq", "Qualification / Placement", "Acceptable math placement", "Qualified / Placement", "", true);
+      }
+      if (hasOrInst) {
+        addItem("Prereq", "Instructor approval", "Instructor approval", "Approval required", instDetail, true);
+      }
+    }
+  }
+
+  // Extract Coreq block
+  if (/\bCo-?req(?:uisite)?(?:\(s\))?:/i.test(txt)) {
+    let coBlock = txt.replace(/^.*?\bCo-?req(?:uisite)?(?:\(s\))?:\s*/i, "");
+    coBlock = coBlock
+      .replace(/\s*(?:Recommended prep:|Textbook [Cc]ost:|This\s+(?:class|course|section)|Students MUST|Email\s|In addition to tuition).*$/i, "")
+      .replace(/\.$/, "")
+      .trim();
+
+    const mLinked = coBlock.match(/Students must also enroll in ([A-Z]{2,5}\s*\d+[A-Z]*)\s*\((\d+)\)/i);
+    if (mLinked) {
+      addItem("Coreq", "Course", normCourseCode(mLinked[1]), "Concurrent", `Linked CRN: ${mLinked[2]}`, false);
+    } else {
+      for (const cCode of extractNarrCourses(coBlock, validSubjects)) {
+        addItem("Coreq", "Course", cCode, "Concurrent", "", false);
+      }
+    }
+  }
+
+  return items;
+}
+
+function buildSectionPrereqRows(rawRows) {
+  const validSubjects = new Set(rawRows.map(r => r.Course_Name).filter(Boolean));
+  const seen = new Set();
+  const dedup = [];
+
+  for (const r of rawRows) {
+    const key = `${r.Semester}||${r.CRN}||${r.Base_Course}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    dedup.push(r);
+  }
+
+  const outRows = [];
+
+  for (const sec of dedup) {
+    const narrItems = extractNarrativeClauses(sec.Section_Narr, validSubjects);
+    const prereqRules = [];
+    let maxGrp = 0;
+    let lastGrp = 0;
+
+    for (const ni of narrItems.filter(x => x.Relation === "Prereq")) {
+      const existing = prereqRules.find(
+        p => p.Requirement === ni.Requirement && p.Requirement_Type === ni.Requirement_Type
+      );
+      if (existing) {
+        if (ni.Details && !existing.Details) existing.Details = ni.Details;
+        lastGrp = existing.Logic_Group;
+        continue;
+      }
+
+      const targetGrp = ni.Or_With_Prev && lastGrp > 0 ? lastGrp : ++maxGrp;
+      const sameGrp = prereqRules.filter(p => p.Logic_Group === targetGrp);
+      let branch = String(targetGrp);
+      if (sameGrp.length > 0) {
+        sameGrp.forEach((p, idx) => {
+          if (p.Branch === String(targetGrp)) {
+            p.Branch = `${targetGrp}${String.fromCharCode(65 + idx)}`;
+          }
+        });
+        branch = `${targetGrp}${String.fromCharCode(65 + sameGrp.length)}`;
+      }
+
+      prereqRules.push({
+        Relation: "Prereq",
+        Requirement_Type: ni.Requirement_Type,
+        Requirement: ni.Requirement,
+        Min_Grade_or_Status: ni.Min_Grade_or_Status,
+        Logic_Group: targetGrp,
+        Branch: branch,
+        Details: ni.Details,
+        Source_Fields: ni.Source
+      });
+      lastGrp = targetGrp;
+    }
+
+    const coreqRules = [];
+    let cGrp = 1;
+    for (const ci of narrItems.filter(x => x.Relation === "Coreq")) {
+      const existing = coreqRules.find(c => c.Requirement === ci.Requirement);
+      if (existing) {
+        if (ci.Details && !existing.Details.includes(ci.Details)) {
+          existing.Details = [existing.Details, ci.Details].filter(Boolean).join("; ");
+        }
+        continue;
+      }
+      coreqRules.push({
+        Relation: "Coreq",
+        Requirement_Type: ci.Requirement_Type,
+        Requirement: ci.Requirement,
+        Min_Grade_or_Status: ci.Min_Grade_or_Status,
+        Logic_Group: cGrp,
+        Branch: String(cGrp),
+        Details: ci.Details,
+        Source_Fields: ci.Source
+      });
+      cGrp++;
+    }
+
+    for (const rule of [...prereqRules, ...coreqRules]) {
+      outRows.push([
+        sec.Semester,
+        sec.Course_Name,
+        sec.Course_Num,
+        sec.Base_Course,
+        sec.CRN,
+        rule.Relation,
+        rule.Requirement_Type,
+        rule.Requirement,
+        rule.Min_Grade_or_Status,
+        rule.Logic_Group,
+        rule.Branch,
+        rule.Details,
+        rule.Source_Fields
+      ]);
+    }
+  }
+
+  return outRows;
+}
+
+// ==============================================================================
+// 8. GOOGLE SHEETS ATOMIC MERGE & CELL FORMATTING
+// ==============================================================================
+async function ensureTabExists(client, sheetId, existingSheets, tabTitle) {
+  const found = existingSheets.find(p => p && p.title === tabTitle);
+  if (found) return found.sheetId;
+
+  const res = await client.request({
+    url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}:batchUpdate`,
+    method: "POST",
+    data: {
+      requests: [{ addSheet: { properties: { title: tabTitle } } }]
+    }
+  });
+  return res.data.replies?.[0]?.addSheet?.properties?.sheetId;
+}
+
+async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newDataRows, replacedCanonicalTerms, isCoursesTab) {
+  const encodedTab = encodeURIComponent(tabTitle);
+  let existingRows = [];
+  try {
+    const getRes = await client.request({
+      url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodedTab}`,
+      method: "GET"
+    });
+    existingRows = Array.isArray(getRes.data.values) ? getRes.data.values : [];
+  } catch (err) {
+    console.warn(`Reading existing ${tabTitle} note:`, err.message);
+  }
+
+  const preservedRows = [];
+  let maxHistoricalCourseId = 0;
+
+  if (existingRows.length > 1) {
+    const existingHeaders = existingRows[0];
+    const semColIdx = Math.max(0, existingHeaders.findIndex(h => String(h || "").trim().toLowerCase() === "semester"));
+    const idColIdx = existingHeaders.findIndex(h => String(h || "").trim().toLowerCase() === "course_id");
+
+    for (let r = 1; r < existingRows.length; r++) {
+      const row = existingRows[r];
+      if (!row || row.length === 0) continue;
+      const rowTermKey = canonicalSemesterKey(row[semColIdx]);
+      if (!replacedCanonicalTerms.has(rowTermKey)) {
+        const padded = headers.map((_, idx) => (row[idx] !== undefined ? row[idx] : ""));
+        if (isCoursesTab && idColIdx >= 0) {
+          const idVal = Number(padded[idColIdx]);
+          if (Number.isFinite(idVal) && idVal > maxHistoricalCourseId) {
+            maxHistoricalCourseId = idVal;
+          }
+        }
+        preservedRows.push(padded);
+      }
+    }
+  }
+
+  // Assign sequential Course_ID continuing after preserved historical rows
+  const formattedNewRows = isCoursesTab
+    ? newDataRows.map((obj, idx) => {
+        const courseId = maxHistoricalCourseId + idx + 1;
+        return [
+          courseId,
+          obj.Semester,
+          obj.Course_Category,
+          obj.Division,
+          obj.Building,
+          obj.Room,
+          obj.Course,
+          obj.Base_Course_List,
+          obj.Course_Alpha,
+          obj.Section,
+          obj.CRN,
+          obj.Enrollment,
+          obj.Open_Seats,
+          obj.Percent_Full,
+          obj.Credits,
+          obj.Days,
+          obj.Start_Minutes ?? "",
+          obj.End_Minutes ?? "",
+          obj.Start_Time_Str,
+          obj.End_Time_Str,
+          obj.Instructor,
+          obj.Attributes,
+          obj.CrossList_Key,
+          obj.Part_Of_Term_Code,
+          obj.Section_Start_Date,
+          obj.Section_End_Date,
+          obj.Orig_Category,
+          obj.Orig_Building,
+          obj.Orig_Room,
+          obj.Orig_Start_Min ?? "",
+          obj.Orig_End_Min ?? "",
+          obj.Orig_Days,
+          obj.Orig_Instructor,
+          obj.Is_Moved,
+          obj.Is_Deleted
+        ];
+      })
+    : newDataRows;
+
+  const combinedValues = [headers, ...preservedRows, ...formattedNewRows];
+  console.log(
+    `${tabTitle}: preserving ${preservedRows.length} historical rows, writing ${formattedNewRows.length} updated rows.`
+  );
+
+  await client.request({
+    url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodedTab}:clear`,
+    method: "POST"
+  });
+
+  await client.request({
+    url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodedTab}!A1?valueInputOption=USER_ENTERED`,
+    method: "PUT",
+    data: {
+      range: `${tabTitle}!A1`,
+      majorDimension: "ROWS",
+      values: combinedValues
+    }
+  });
+
+  // Enforce explicit Number & Text formatting so Google Sheets never turns numbers into dates
+  if (typeof gid === "number" && combinedValues.length > 1) {
+    const totalRows = combinedValues.length;
+    const textCols = isCoursesTab ? [9, 10, 23] : [2, 4]; // Section, CRN, Part_Of_Term_Code / Course_Number, CRN
+    const numCols = isCoursesTab ? [0, 11, 12, 13, 14, 16, 17, 29, 30] : [9]; // Course_ID, Enrollment, Open_Seats, Percent_Full, Credits, Minutes / Logic_Group
+
+    const formatRequests = [
+      ...textCols.map(colIdx => ({
+        repeatCell: {
+          range: { sheetId: gid, startRowIndex: 1, endRowIndex: totalRows, startColumnIndex: colIdx, endColumnIndex: colIdx + 1 },
+          cell: { userEnteredFormat: { numberFormat: { type: "TEXT", pattern: "@" } } },
+          fields: "userEnteredFormat.numberFormat"
+        }
+      })),
+      ...numCols.map(colIdx => ({
+        repeatCell: {
+          range: { sheetId: gid, startRowIndex: 1, endRowIndex: totalRows, startColumnIndex: colIdx, endColumnIndex: colIdx + 1 },
+          cell: { userEnteredFormat: { numberFormat: { type: "NUMBER", pattern: "0" } } },
+          fields: "userEnteredFormat.numberFormat"
+        }
+      }))
+    ];
+
+    await client.request({
+      url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}:batchUpdate`,
+      method: "POST",
+      data: { requests: formatRequests }
+    });
   }
 }
 
-function sectionToSheetRow(sec) {
-  const pInst = sec.instructors[0] || { first: "", last: "" };
-  const sInst = sec.instructors[1] || { first: "", last: "" };
-  const tInst = sec.instructors[2] || { first: "", last: "" };
-
-  return [
-    sec.semLabel,
-    sec.crn,
-    sec.subj,
-    sec.crseNum,
-    sec.section,
-    sec.division,
-    sec.status,
-    sec.crossListInfo || "",
-    sec.credits,
-    sec.rooms,
-    sec.days,
-    sec.beginTime,
-    sec.endTime,
-    sec.ptrm,
-    sec.startDate,
-    sec.endDate,
-    sec.enrolled,
-    sec.crossListTotalEnrl !== undefined ? sec.crossListTotalEnrl : sec.explicitXlstEnrl,
-    sec.openSeats,
-    `${sec.pctFull}%`,
-    pInst.first,
-    pInst.last,
-    sInst.first,
-    sInst.last,
-    tInst.first,
-    tInst.last,
-    sec.crsPrereq,
-    sec.crsCoreq,
-    sec.secPrereq,
-    sec.secCoreq,
-    sec.narrative,
-    sec.attrs
-  ];
-}
-
-async function writeRowsToGoogleSheet(newRows, gatheredTermCodes) {
-  if (!Array.isArray(newRows) || newRows.length === 0) {
-    throw new Error("Aborting Google Sheet write because 0 rows were fetched (existing sheet data preserved).");
+async function writeAllToGoogleSheet(processedCourses, processedPrereqs, gatheredTermCodes) {
+  if (!Array.isArray(processedCourses) || processedCourses.length === 0) {
+    throw new Error("Aborting Google Sheet write because 0 processed rows were generated.");
   }
 
   const sheetId = process.env.GOOGLE_SHEET_ID;
@@ -604,161 +1450,98 @@ async function writeRowsToGoogleSheet(newRows, gatheredTermCodes) {
     scopes: ["https://www.googleapis.com/auth/spreadsheets"]
   });
   const client = await auth.getClient();
-  const encodedTab = encodeURIComponent(TARGET_SHEET_TAB);
 
-  // 1. Read existing sheet values & sheetId so other terms are preserved
   const metaRes = await client.request({
     url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets(properties(sheetId,title))`,
     method: "GET"
   });
-  const targetSheetProps = (metaRes.data.sheets || [])
-    .map(s => s.properties)
-    .find(p => p && p.title === TARGET_SHEET_TAB);
+  const existingSheets = (metaRes.data.sheets || []).map(s => s.properties);
 
-  let existingRows = [];
-  try {
-    const getRes = await client.request({
-      url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodedTab}`,
-      method: "GET"
-    });
-    existingRows = Array.isArray(getRes.data.values) ? getRes.data.values : [];
-  } catch (err) {
-    console.warn("Could not read existing rows (starting fresh):", err.message);
-  }
+  const coursesGid = await ensureTabExists(client, sheetId, existingSheets, COURSES_TAB);
+  const prereqsGid = await ensureTabExists(client, sheetId, existingSheets, PREREQS_TAB);
 
   const replacedCanonicalTerms = new Set(gatheredTermCodes.map(canonicalSemesterKey));
-  const preservedDataRows = [];
 
-  if (existingRows.length > 1) {
-    const existingHeaders = existingRows[0];
-    const semColIdx = Math.max(0, existingHeaders.findIndex(h => String(h || "").trim().toLowerCase() === "semester"));
-    for (let r = 1; r < existingRows.length; r++) {
-      const row = existingRows[r];
-      if (!row || row.length === 0) continue;
-      const rowTermKey = canonicalSemesterKey(row[semColIdx]);
-      if (!replacedCanonicalTerms.has(rowTermKey)) {
-        // Pad row to 32 columns if needed
-        const padded = OUTPUT_HEADERS.map((_, idx) => (row[idx] !== undefined ? row[idx] : ""));
-        preservedDataRows.push(padded);
-      }
-    }
-  }
-
-  console.log(
-    `Preserving ${preservedDataRows.length} rows from other semesters; writing ${newRows.length} updated rows.`
+  await mergeAndWriteTab(
+    client,
+    sheetId,
+    COURSES_TAB,
+    coursesGid,
+    COURSES_HEADERS,
+    processedCourses,
+    replacedCanonicalTerms,
+    true
   );
 
-  const combinedValues = [OUTPUT_HEADERS, ...preservedDataRows, ...newRows];
-
-  // 2. Clear and write merged rows
-  await client.request({
-    url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodedTab}:clear`,
-    method: "POST"
-  });
-
-  await client.request({
-    url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodedTab}!A1?valueInputOption=USER_ENTERED`,
-    method: "PUT",
-    data: {
-      range: `${TARGET_SHEET_TAB}!A1`,
-      majorDimension: "ROWS",
-      values: combinedValues
-    }
-  });
-
-  // 3. Enforce explicit number & text formats so Google Sheets never converts enrollment/seats to dates
-  if (targetSheetProps && typeof targetSheetProps.sheetId === "number") {
-    const gid = targetSheetProps.sheetId;
-    const totalRows = combinedValues.length;
-    const formatRequests = [
-      // Plain text (@) for CRN (1), Course Number (3), Section (4), Part of Term (13)
-      ...[1, 3, 4, 13].map(colIdx => ({
-        repeatCell: {
-          range: { sheetId: gid, startRowIndex: 1, endRowIndex: totalRows, startColumnIndex: colIdx, endColumnIndex: colIdx + 1 },
-          cell: { userEnteredFormat: { numberFormat: { type: "TEXT", pattern: "@" } } },
-          fields: "userEnteredFormat.numberFormat"
-        }
-      })),
-      // Integer number (0) for Credits (8), Current Enrollment (16), Cross-List Enrollment (17), Seats Open (18)
-      ...[8, 16, 17, 18].map(colIdx => ({
-        repeatCell: {
-          range: { sheetId: gid, startRowIndex: 1, endRowIndex: totalRows, startColumnIndex: colIdx, endColumnIndex: colIdx + 1 },
-          cell: { userEnteredFormat: { numberFormat: { type: "NUMBER", pattern: "0" } } },
-          fields: "userEnteredFormat.numberFormat"
-        }
-      })),
-      // Percent format (0%) for Percent Full (19)
-      {
-        repeatCell: {
-          range: { sheetId: gid, startRowIndex: 1, endRowIndex: totalRows, startColumnIndex: 19, endColumnIndex: 20 },
-          cell: { userEnteredFormat: { numberFormat: { type: "PERCENT", pattern: "0%" } } },
-          fields: "userEnteredFormat.numberFormat"
-        }
-      }
-    ];
-
-    await client.request({
-      url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}:batchUpdate`,
-      method: "POST",
-      data: { requests: formatRequests }
-    });
-  }
+  await mergeAndWriteTab(
+    client,
+    sheetId,
+    PREREQS_TAB,
+    prereqsGid,
+    PREREQS_HEADERS,
+    processedPrereqs,
+    replacedCanonicalTerms,
+    false
+  );
 }
 
+// ==============================================================================
+// 9. MAIN ENTRYPOINT
+// ==============================================================================
 async function main() {
   const candidateTerms = getCandidateTermCodes();
   console.log(`Checking candidate KCC terms: ${candidateTerms.join(", ")}`);
   await initPortalSession();
 
-  const allRows = [];
+  const allProcessedCourses = [];
+  const allProcessedPrereqs = [];
   const gatheredTermCodes = [];
 
   for (const termCode of candidateTerms) {
-    let firstSecs;
+    let firstRawRows;
     try {
-      firstSecs = await fetchSubjectSectionObjects(termCode, KCC_SUBJECTS[0]);
+      firstRawRows = await fetchSubjectRawRows(termCode, KCC_SUBJECTS[0]);
     } catch (err) {
       console.log(`Term ${termCode} not active/published (${err.message.split(":")[0]}), skipping.`);
       continue;
     }
 
-    const termSections = [...firstSecs];
+    const termRawRows = [...firstRawRows];
     const remainingSubjects = KCC_SUBJECTS.slice(1);
 
     for (let i = 0; i < remainingSubjects.length; i += 6) {
       const batch = remainingSubjects.slice(i, i + 6);
       const batchResults = await Promise.all(
         batch.map(subj =>
-          fetchSubjectSectionObjects(termCode, subj).catch(err => {
+          fetchSubjectRawRows(termCode, subj).catch(err => {
             console.warn(`Skipping ${termCode}/${subj}: ${err.message}`);
             return [];
           })
         )
       );
-      batchResults.forEach(list => termSections.push(...list));
+      batchResults.forEach(list => termRawRows.push(...list));
     }
 
-    if (termSections.length === 0) {
+    if (termRawRows.length === 0) {
       console.log(`Term ${termCode} returned 0 sections, skipping.`);
       continue;
     }
 
-    reconstructCrossListsForTerm(termSections);
+    const multiInstCrns = new Set(termRawRows.filter(r => r.Instructor_Count > 1).map(r => r.CRN));
+    const processedCourses = processTermCourses(termRawRows);
+    const processedPrereqs = buildSectionPrereqRows(termRawRows);
 
-    const xlCount = termSections.filter(s => s.crossListInfo).length;
-    const multiInstCount = termSections.filter(s => s.instructors.length > 1).length;
     console.log(
-      `Term ${termCode} (${bannerTermToLabel(termCode)}): ${termSections.length} sections, ${xlCount} cross-listed, ${multiInstCount} with 2+ instructors.`
+      `Term ${termCode} (${bannerTermToLabel(termCode)}): ${processedCourses.length} processed offerings, ` +
+      `${processedPrereqs.length} prereq/coreq rules, ${multiInstCrns.size} CRNs with 2+ instructors.`
     );
 
     gatheredTermCodes.push(termCode);
-    for (const sec of termSections) {
-      allRows.push(sectionToSheetRow(sec));
-    }
+    allProcessedCourses.push(...processedCourses);
+    allProcessedPrereqs.push(...processedPrereqs);
   }
 
-  console.log(`Writing ${allRows.length} total sections across terms [${gatheredTermCodes.join(", ")}] to Google Sheet...`);
-  await writeRowsToGoogleSheet(allRows, gatheredTermCodes);
+  await writeAllToGoogleSheet(allProcessedCourses, allProcessedPrereqs, gatheredTermCodes);
   console.log("Sync complete.");
 }
 
