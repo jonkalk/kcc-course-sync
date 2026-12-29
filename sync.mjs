@@ -18,28 +18,14 @@ const KCC_SUBJECTS = [
   "SSCI", "SSM", "WELD"
 ];
 
-// Subject -> KCC Division lookup
+// Fallback Subject -> Division lookup if Banner divsCode is blank
 const SUBJECT_DIVISION_MAP = {
-  ACC: "Business & Hospitality", BUS: "Business & Hospitality",
-  BLAW: "Business & Hospitality", CULN: "Business & Hospitality",
-  ECON: "Business & Hospitality", ENT: "Business & Hospitality",
-  HOST: "Business & Hospitality", MGT: "Business & Hospitality",
-  AMT: "Trade Technology", CARP: "Trade Technology",
-  EIMT: "Trade Technology", ETRO: "Trade Technology",
-  FENG: "Trade Technology", WELD: "Trade Technology",
-  NURS: "Health Education", HLTH: "Health Education", PH: "Health Education",
-  BIOL: "Science & Mathematics", BOT: "Science & Mathematics",
-  CHEM: "Science & Mathematics", ICS: "Science & Mathematics",
-  MARE: "Science & Mathematics", MATH: "Science & Mathematics",
-  PHYL: "Science & Mathematics", PHYS: "Science & Mathematics",
-  SCI: "Science & Mathematics", SSM: "Science & Mathematics",
-  ART: "Language, Arts & Humanities", CM: "Language, Arts & Humanities",
-  ENG: "Language, Arts & Humanities", HAW: "Language, Arts & Humanities",
-  HIST: "Language, Arts & Humanities", HWST: "Language, Arts & Humanities",
-  MUS: "Language, Arts & Humanities", PHIL: "Language, Arts & Humanities",
-  REL: "Language, Arts & Humanities", SP: "Language, Arts & Humanities",
-  ECED: "Social Sciences", HDFS: "Social Sciences",
-  PSY: "Social Sciences", SOC: "Social Sciences", SSCI: "Social Sciences"
+  ACC: "BUS", BUS: "BUS", BLAW: "BUS", CULN: "BUS", ECON: "BUS", ENT: "BUS", HOST: "BUS", MGT: "BUS",
+  AMT: "TT", CARP: "TT", EIMT: "TT", ETRO: "TT", FENG: "TT", WELD: "TT",
+  NURS: "HLTH", HLTH: "HLTH", PH: "HLTH",
+  BIOL: "SM", BOT: "SM", CHEM: "SM", ICS: "SM", MARE: "SM", MATH: "SM", PHYL: "SM", PHYS: "SM", SCI: "SM", SSM: "SM",
+  ART: "LAH", CM: "LAH", ENG: "LAH", HAW: "LAH", HIST: "LAH", HWST: "LAH", MUS: "LAH", PHIL: "LAH", REL: "LAH", SP: "LAH",
+  ECED: "SS", HDFS: "SS", PSY: "SS", SOC: "SS", SSCI: "SS"
 };
 
 const OUTPUT_HEADERS = [
@@ -132,7 +118,7 @@ async function fetchJson(endpoint, params) {
   const res = await fetch(url, { headers });
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(`${endpoint} (${params.termCode}/${params.subjectCode}) HTTP ${res.status}: ${errText.slice(0, 400)}`);
+    throw new Error(`${endpoint} (${params.termCode}/${params.subjectCode}) HTTP ${res.status}: ${errText.slice(0, 300)}`);
   }
   return res.json();
 }
@@ -149,6 +135,46 @@ function splitInstructorName(rawName) {
   return [parts.slice(0, -1).join(" "), parts[parts.length - 1]];
 }
 
+function formatBannerTime(rawTime) {
+  const s = String(rawTime ?? "").trim();
+  if (!s) return "";
+  if (/[ap]m/i.test(s) || s.includes(":")) return s;
+  const digits = s.padStart(4, "0");
+  if (!/^\d{4}$/.test(digits)) return s;
+  const hh = Number(digits.slice(0, 2));
+  const mm = digits.slice(2, 4);
+  if (hh === 0 && mm === "00") return "";
+  const period = hh >= 12 ? "PM" : "AM";
+  const h12 = hh % 12 === 0 ? 12 : hh % 12;
+  return `${h12}:${mm} ${period}`;
+}
+
+function extractMeetingDays(m) {
+  const direct = m.days ?? m.meetingDays ?? m.daysOfWeek ?? "";
+  if (String(direct).trim()) return String(direct).trim();
+  const flags = [
+    m.sunDay,
+    m.monDay,
+    m.tueDay,
+    m.wedDay,
+    m.thuDay,
+    m.friDay,
+    m.satDay
+  ]
+    .map(v => String(v || "").trim())
+    .filter(Boolean)
+    .join("");
+  return flags;
+}
+
+function extractReqLine(text, labelPattern) {
+  const lines = String(text || "").split(/\r?\n/);
+  const matched = lines
+    .map(l => l.trim())
+    .filter(l => labelPattern.test(l));
+  return matched.join(" | ");
+}
+
 function indexByKey(arr, keyFn) {
   const map = new Map();
   for (const item of Array.isArray(arr) ? arr : []) {
@@ -160,7 +186,9 @@ function indexByKey(arr, keyFn) {
   return map;
 }
 
-async function fetchSubjectRows(termCode, subjectCode, logSampleKeys = false) {
+let LOGGED_TIMED_MEETING = false;
+
+async function fetchSubjectRows(termCode, subjectCode) {
   const params = { termCode, subjectCode, campusCode: CAMPUS_CODE };
   const [
     rawBase,
@@ -194,91 +222,149 @@ async function fetchSubjectRows(termCode, subjectCode, logSampleKeys = false) {
   const ptrmDates = unwrapList(rawPtrm);
   const courseDesc = unwrapList(rawCourseDesc);
 
-  if (logSampleKeys) {
-    console.log(
-      "Raw base-section shape:",
-      Array.isArray(rawBase) ? "array" : typeof rawBase,
-      rawBase && typeof rawBase === "object" && !Array.isArray(rawBase) ? Object.keys(rawBase) : ""
-    );
-    if (baseSections[0]) console.log("Sample base-section record:", JSON.stringify(baseSections[0]));
-    if (sectionCounts[0]) console.log("Sample section-counts record:", JSON.stringify(sectionCounts[0]));
-    if (meetings[0]) console.log("Sample meetings record:", JSON.stringify(meetings[0]));
-    if (ptrmDates[0]) console.log("Sample ptrm-dates record:", JSON.stringify(ptrmDates[0]));
-    if (sectionAttrib[0]) console.log("Sample section-attrib record:", JSON.stringify(sectionAttrib[0]));
-    if (sectionNotes[0]) console.log("Sample section-notes record:", JSON.stringify(sectionNotes[0]));
-    if (courses[0]) console.log("Sample courses record:", JSON.stringify(courses[0]));
+  if (!LOGGED_TIMED_MEETING && meetings.length > 0) {
+    const timed = meetings.find(m => m.bldgCode && m.bldgCode !== "ONLINE");
+    if (timed) {
+      console.log("Sample timed meeting record:", JSON.stringify(timed));
+      if (courseDesc[0]) console.log("Sample course-desc record:", JSON.stringify(courseDesc[0]));
+      LOGGED_TIMED_MEETING = true;
+    }
   }
 
-  const crnKey = r => String(r.crn ?? r.CRN ?? r.crnNumb ?? r.sectionCrn ?? r.id ?? "").trim();
-  const crsKey = r => `${r.subjectCode ?? r.subjCode ?? subjectCode}-${r.courseNumber ?? r.crseNumb ?? ""}`;
+  const getCrn = r =>
+    String(r.ssbsectCrn ?? r.crn ?? r.ssbsectCrn1 ?? r.sirasgnCrn ?? r.CRN ?? "").trim();
+  const getCrsKey = r =>
+    `${r.ssbsectSubjCode ?? r.subjCode ?? r.scbcrseSubjCode ?? subjectCode}-${r.ssbsectCrseNumb ?? r.crseNumb ?? r.scbcrseCrseNumb ?? ""}`;
 
-  const countsByCrn = indexByKey(sectionCounts, crnKey);
-  const descByCrn = indexByKey(sectionDesc, crnKey);
-  const notesByCrn = indexByKey(sectionNotes, crnKey);
-  const attribByCrn = indexByKey(sectionAttrib, crnKey);
-  const meetingsByCrn = indexByKey(meetings, crnKey);
-  const ptrmByCode = indexByKey(ptrmDates, r => String(r.ptrmCode ?? r.partOfTerm ?? "").trim());
-  const courseByCode = indexByKey(courses, crsKey);
-  const courseDescByCode = indexByKey(courseDesc, crsKey);
+  // Group base-section rows by CRN (UH returns one row per assigned instructor in SIRASGN)
+  const sectionsByCrn = new Map();
+  for (const row of baseSections) {
+    const crn = getCrn(row);
+    if (!crn) continue;
+    if (!sectionsByCrn.has(crn)) {
+      sectionsByCrn.set(crn, { primary: row, instructors: [] });
+    }
+    const entry = sectionsByCrn.get(crn);
+    const first = String(row.spridenFirstName ?? "").trim();
+    const last = String(row.spridenLastName ?? "").trim();
+    if (first || last) {
+      const exists = entry.instructors.some(i => i.first === first && i.last === last);
+      if (!exists) {
+        entry.instructors.push({
+          first,
+          last,
+          isPrimary: String(row.sirasgnPrimaryInd ?? "").toUpperCase() === "Y"
+        });
+      }
+    }
+  }
+
+  const countsByCrn = indexByKey(sectionCounts, getCrn);
+  const descByCrn = indexByKey(sectionDesc, getCrn);
+  const notesByCrn = indexByKey(sectionNotes, getCrn);
+  const attribByCrn = indexByKey(sectionAttrib, getCrn);
+  const meetingsByCrn = indexByKey(meetings, getCrn);
+  const ptrmByCode = indexByKey(ptrmDates, r => String(r.ptrmCode ?? r.ssbsectPtrmCode ?? "").trim());
+  const courseByCrn = indexByKey(courses, getCrn);
+  const courseByCode = indexByKey(courses, getCrsKey);
+  const courseDescByCrn = indexByKey(courseDesc, getCrn);
+  const courseDescByCode = indexByKey(courseDesc, getCrsKey);
 
   const semLabel = bannerTermToLabel(termCode);
   const rows = [];
 
-  for (const sec of baseSections) {
-    const crn = crnKey(sec);
-    if (!crn) continue;
-
-    const subj = String(sec.subjectCode ?? sec.subjCode ?? subjectCode).trim();
-    const crseNum = String(sec.courseNumber ?? sec.crseNumb ?? "").trim();
-    const section = String(sec.seqNumb ?? sec.section ?? sec.sectionNumber ?? "").trim();
-    const division = SUBJECT_DIVISION_MAP[subj] || "Other";
-
-    const cnt = (countsByCrn.get(crn) || [])[0] || {};
-    const enrolled = Number(cnt.enrolled ?? cnt.actualEnrollment ?? cnt.seatsFilled ?? 0);
-    const openSeats = Number(cnt.seatsAvail ?? cnt.seatsAvailable ?? cnt.openSeats ?? 0);
-    const maxCap = Number(cnt.maxEnrollment ?? cnt.capacity ?? (enrolled + openSeats));
-    const pctFull = maxCap > 0 ? Math.round((enrolled / maxCap) * 100) : 0;
-
-    const mtgList = meetingsByCrn.get(crn) || [];
-    const rooms = [...new Set(mtgList.map(m =>
-      [m.bldgCode ?? m.building, m.roomCode ?? m.room].filter(Boolean).join(" ").trim()
-    ).filter(Boolean))].join(" / ");
-    const days = mtgList.map(m => m.days ?? m.meetingDays ?? "").filter(Boolean).join(" / ");
-    const beginTime = (mtgList[0]?.beginTime ?? mtgList[0]?.startTime ?? "").toString();
-    const endTime = (mtgList[0]?.endTime ?? "").toString();
-
-    const rawInstructors = [];
-    for (const m of mtgList) {
-      const list = Array.isArray(m.instructors) ? m.instructors : [m.instructorName ?? m.instructor];
-      for (const inst of list) {
-        const name = typeof inst === "object" && inst !== null
-          ? (inst.fullName || `${inst.firstName || ""} ${inst.lastName || ""}`.trim())
-          : String(inst || "").trim();
-        if (name && !rawInstructors.includes(name)) rawInstructors.push(name);
-      }
-    }
-    const [pFirst, pLast] = splitInstructorName(rawInstructors[0]);
-    const [sFirst, sLast] = splitInstructorName(rawInstructors[1]);
-    const [tFirst, tLast] = splitInstructorName(rawInstructors[2]);
-
-    const ptrm = String(sec.ptrmCode ?? sec.partOfTerm ?? "").trim();
-    const ptrmInfo = (ptrmByCode.get(ptrm) || [])[0] || {};
-    const startDate = String(sec.startDate ?? ptrmInfo.startDate ?? "").trim();
-    const endDate = String(sec.endDate ?? ptrmInfo.endDate ?? "").trim();
-
-    const attrs = (attribByCrn.get(crn) || [])
-      .map(a => a.attrCode ?? a.attributeCode ?? a.code ?? "")
-      .filter(Boolean)
-      .join(", ");
-
-    const narrative = [
-      ...(descByCrn.get(crn) || []).map(d => d.description ?? d.text ?? ""),
-      ...(notesByCrn.get(crn) || []).map(n => n.note ?? n.text ?? n.comment ?? "")
-    ].filter(Boolean).join(" | ");
+  for (const [crn, { primary: sec, instructors }] of sectionsByCrn.entries()) {
+    const subj = String(sec.ssbsectSubjCode ?? sec.subjCode ?? subjectCode).trim();
+    const crseNum = String(sec.ssbsectCrseNumb ?? sec.crseNumb ?? "").trim();
+    const section = String(sec.ssbsectSeqNumb ?? sec.seqNumb ?? "").trim();
 
     const cKey = `${subj}-${crseNum}`;
-    const cMeta = (courseByCode.get(cKey) || [])[0] || {};
-    const cDescMeta = (courseDescByCode.get(cKey) || [])[0] || {};
+    const cMeta = (courseByCrn.get(crn) || courseByCode.get(cKey) || [])[0] || {};
+    const cDescMeta = (courseDescByCrn.get(crn) || courseDescByCode.get(cKey) || [])[0] || {};
+
+    const division = String(cMeta.divsCode ?? SUBJECT_DIVISION_MAP[subj] ?? "").trim();
+
+    const ssts = String(sec.ssbsectSstsCode ?? "A").trim().toUpperCase();
+    const status = ssts === "A" ? "Active" : ssts;
+
+    const cnt = (countsByCrn.get(crn) || [])[0] || {};
+    const enrolled = Number(cnt.enrl ?? cnt.enrolled ?? 0);
+    const openSeats = Number(cnt.seatsAvail ?? cnt.openSeats ?? 0);
+    const maxCap = Number(cnt.maxEnrl ?? cnt.maxEnrollment ?? (enrolled + openSeats));
+    const pctFull = maxCap > 0 ? Math.round((enrolled / maxCap) * 100) : 0;
+
+    // Sort primary instructor first if SIRASGN primary indicator is present
+    instructors.sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary));
+
+    const mtgList = (meetingsByCrn.get(crn) || []).sort(
+      (a, b) => Number(a.meetNo ?? 0) - Number(b.meetNo ?? 0)
+    );
+
+    const rooms = [...new Set(
+      mtgList
+        .map(m => [m.bldgCode ?? m.building, m.roomCode ?? m.room].filter(Boolean).join(" ").trim())
+        .filter(Boolean)
+    )].join(" / ");
+
+    const days = mtgList
+      .map(extractMeetingDays)
+      .filter(Boolean)
+      .join(" / ");
+
+    const beginTime = formatBannerTime(mtgList[0]?.beginTime ?? mtgList[0]?.startTime ?? "");
+    const endTime = formatBannerTime(mtgList[0]?.endTime ?? "");
+
+    // Fallback to meeting-level instructors if base-section had none
+    if (instructors.length === 0) {
+      for (const m of mtgList) {
+        const list = Array.isArray(m.instructors) ? m.instructors : [m.instructorName ?? m.instructor];
+        for (const inst of list) {
+          const name = typeof inst === "object" && inst !== null
+            ? (inst.fullName || `${inst.firstName || ""} ${inst.lastName || ""}`.trim())
+            : String(inst || "").trim();
+          if (name) {
+            const [f, l] = splitInstructorName(name);
+            if (!instructors.some(i => i.first === f && i.last === l)) {
+              instructors.push({ first: f, last: l, isPrimary: false });
+            }
+          }
+        }
+      }
+    }
+
+    const pInst = instructors[0] || { first: "", last: "" };
+    const sInst = instructors[1] || { first: "", last: "" };
+    const tInst = instructors[2] || { first: "", last: "" };
+
+    const ptrm = String(cnt.ptrmCode ?? sec.ssbsectPtrmCode ?? "").trim();
+    const ptrmInfo = (ptrmByCode.get(ptrm) || [])[0] || {};
+    const startDate = String(mtgList[0]?.startDate ?? sec.startDate ?? ptrmInfo.startDate ?? "").trim();
+    const endDate = String(mtgList[mtgList.length - 1]?.endDate ?? sec.endDate ?? ptrmInfo.endDate ?? "").trim();
+
+    const credits =
+      mtgList[0]?.creditHrSess ??
+      cMeta.creditHrLow ??
+      sec.creditHours ??
+      "";
+
+    const attrs = [...new Set(
+      (attribByCrn.get(crn) || [])
+        .map(a => String(a.attrCode ?? a.code ?? "").trim())
+        .filter(Boolean)
+    )].join(", ");
+
+    const rawNotes = [
+      ...(descByCrn.get(crn) || []).map(d => d.textNarrative ?? d.description ?? d.text ?? ""),
+      ...(notesByCrn.get(crn) || []).map(n => n.textNarrative ?? n.note ?? n.text ?? n.comment ?? "")
+    ].filter(Boolean);
+
+    const narrative = rawNotes.join(" | ");
+    const courseCatalogDesc = String(cDescMeta.textNarrative ?? cDescMeta.description ?? cDescMeta.prerequisites ?? "");
+
+    const secPrereq = extractReqLine(narrative, /^prereq(?:uisite)?s?\s*:/i);
+    const secCoreq = extractReqLine(narrative, /^coreq(?:uisite)?s?\s*:/i);
+    const crsPrereq = extractReqLine(courseCatalogDesc, /^prereq(?:uisite)?s?\s*:/i) || String(cMeta.prereqText ?? "");
+    const crsCoreq = extractReqLine(courseCatalogDesc, /^coreq(?:uisite)?s?\s*:/i) || String(cMeta.coreqText ?? "");
 
     rows.push([
       semLabel,
@@ -287,9 +373,9 @@ async function fetchSubjectRows(termCode, subjectCode, logSampleKeys = false) {
       crseNum,
       section,
       division,
-      "Active",
-      String(sec.crossListGroup ?? cnt.xlstGroup ?? ""),
-      sec.creditHours ?? sec.credits ?? cMeta.creditHours ?? "",
+      status,
+      String(sec.ssbsectXlstGroup ?? cnt.xlstGroup ?? ""),
+      credits,
       rooms || "TBA",
       days || "TBA",
       beginTime,
@@ -298,19 +384,19 @@ async function fetchSubjectRows(termCode, subjectCode, logSampleKeys = false) {
       startDate,
       endDate,
       enrolled,
-      cnt.xlstEnrolled ?? "",
+      cnt.xlstEnrl ?? cnt.xlstEnrolled ?? "",
       openSeats,
       `${pctFull}%`,
-      pFirst,
-      pLast,
-      sFirst,
-      sLast,
-      tFirst,
-      tLast,
-      String(cMeta.prereqText ?? cDescMeta.prerequisites ?? ""),
-      String(cMeta.coreqText ?? cDescMeta.corequisites ?? ""),
-      String(sec.sectionPrereq ?? ""),
-      String(sec.sectionCoreq ?? ""),
+      pInst.first,
+      pInst.last,
+      sInst.first,
+      sInst.last,
+      tInst.first,
+      tInst.last,
+      crsPrereq,
+      crsCoreq,
+      secPrereq,
+      secCoreq,
       narrative,
       attrs
     ]);
@@ -360,13 +446,11 @@ async function main() {
   await initPortalSession();
 
   const allRows = [];
-  let loggedSample = false;
 
   for (const termCode of terms) {
     let firstRows;
     try {
-      firstRows = await fetchSubjectRows(termCode, KCC_SUBJECTS[0], !loggedSample);
-      loggedSample = true;
+      firstRows = await fetchSubjectRows(termCode, KCC_SUBJECTS[0]);
       allRows.push(...firstRows);
     } catch (err) {
       console.warn(`Skipping term ${termCode}: ${err.message}`);
@@ -378,7 +462,7 @@ async function main() {
       const batch = remainingSubjects.slice(i, i + 6);
       const batchResults = await Promise.all(
         batch.map(subj =>
-          fetchSubjectRows(termCode, subj, false).catch(err => {
+          fetchSubjectRows(termCode, subj).catch(err => {
             console.warn(`Skipping ${termCode}/${subj}: ${err.message}`);
             return [];
           })
