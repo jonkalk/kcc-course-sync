@@ -14,7 +14,7 @@ const KCC_SUBJECTS = [
   "SSCI", "SSM", "WELD"
 ];
 
-// Subject -> KCC Division lookup (extend as needed)
+// Subject -> KCC Division lookup
 const SUBJECT_DIVISION_MAP = {
   ACC: "Business & Hospitality", BUS: "Business & Hospitality",
   BLAW: "Business & Hospitality", CULN: "Business & Hospitality",
@@ -51,7 +51,6 @@ const OUTPUT_HEADERS = [
 ];
 
 function bannerTermToLabel(termCode) {
-  // Banner term codes: YYYY10 = Fall (next cal year), YYYY30 = Spring, YYYY40 = Summer
   const yr = Number(String(termCode).slice(0, 4));
   const suffix = String(termCode).slice(4);
   if (suffix === "30") return `Spring ${yr}`;
@@ -64,7 +63,6 @@ function getDefaultActiveTermCodes() {
   if (process.env.TARGET_TERMS && process.env.TARGET_TERMS.trim()) {
     return process.env.TARGET_TERMS.split(",").map(s => s.trim()).filter(Boolean);
   }
-  // Match KCC semester windows so expired terms (e.g., Fall after Dec 18) are skipped
   const now = new Date();
   const y = now.getFullYear();
   const m = now.getMonth() + 1;
@@ -76,6 +74,20 @@ function getDefaultActiveTermCodes() {
   if (m <= 10 || (m === 11 && d <= 15)) return [`${y + 1}10`];
   if (m === 11 || (m === 12 && d <= 18)) return [`${y + 1}10`, `${y + 1}30`];
   return [`${y + 1}30`];
+}
+
+function unwrapList(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (payload && typeof payload === "object") {
+    for (const key of ["data", "sections", "items", "results", "content", "rows", "records", "list"]) {
+      if (Array.isArray(payload[key])) return payload[key];
+    }
+    const firstArray = Object.values(payload).find(Array.isArray);
+    if (firstArray) return firstArray;
+    const objValues = Object.values(payload).filter(v => v && typeof v === "object" && !Array.isArray(v));
+    if (objValues.length > 0) return objValues;
+  }
+  return [];
 }
 
 async function fetchJson(endpoint, params) {
@@ -121,15 +133,15 @@ function indexByKey(arr, keyFn) {
 async function fetchSubjectRows(termCode, subjectCode, logSampleKeys = false) {
   const params = { termCode, subjectCode, campusCode: CAMPUS_CODE };
   const [
-    baseSections,
-    sectionCounts,
-    sectionDesc,
-    sectionNotes,
-    sectionAttrib,
-    meetings,
-    courses,
-    ptrmDates,
-    courseDesc
+    rawBase,
+    rawCounts,
+    rawDesc,
+    rawNotes,
+    rawAttrib,
+    rawMeetings,
+    rawCourses,
+    rawPtrm,
+    rawCourseDesc
   ] = await Promise.all([
     fetchJson("base-section", params),
     fetchJson("section-counts", params).catch(() => []),
@@ -142,17 +154,33 @@ async function fetchSubjectRows(termCode, subjectCode, logSampleKeys = false) {
     fetchJson("course-desc", params).catch(() => [])
   ]);
 
-  if (logSampleKeys && Array.isArray(baseSections) && baseSections.length > 0) {
-    console.log("Sample base-section keys:", Object.keys(baseSections[0]));
-    if (sectionCounts[0]) console.log("Sample section-counts keys:", Object.keys(sectionCounts[0]));
-    if (meetings[0]) console.log("Sample meetings keys:", Object.keys(meetings[0]));
-    if (ptrmDates[0]) console.log("Sample ptrm-dates keys:", Object.keys(ptrmDates[0]));
-    if (sectionAttrib[0]) console.log("Sample section-attrib keys:", Object.keys(sectionAttrib[0]));
-    if (sectionNotes[0]) console.log("Sample section-notes keys:", Object.keys(sectionNotes[0]));
+  const baseSections = unwrapList(rawBase);
+  const sectionCounts = unwrapList(rawCounts);
+  const sectionDesc = unwrapList(rawDesc);
+  const sectionNotes = unwrapList(rawNotes);
+  const sectionAttrib = unwrapList(rawAttrib);
+  const meetings = unwrapList(rawMeetings);
+  const courses = unwrapList(rawCourses);
+  const ptrmDates = unwrapList(rawPtrm);
+  const courseDesc = unwrapList(rawCourseDesc);
+
+  if (logSampleKeys) {
+    console.log(
+      "Raw base-section shape:",
+      Array.isArray(rawBase) ? "array" : typeof rawBase,
+      rawBase && typeof rawBase === "object" && !Array.isArray(rawBase) ? Object.keys(rawBase) : ""
+    );
+    if (baseSections[0]) console.log("Sample base-section record:", JSON.stringify(baseSections[0]));
+    if (sectionCounts[0]) console.log("Sample section-counts record:", JSON.stringify(sectionCounts[0]));
+    if (meetings[0]) console.log("Sample meetings record:", JSON.stringify(meetings[0]));
+    if (ptrmDates[0]) console.log("Sample ptrm-dates record:", JSON.stringify(ptrmDates[0]));
+    if (sectionAttrib[0]) console.log("Sample section-attrib record:", JSON.stringify(sectionAttrib[0]));
+    if (sectionNotes[0]) console.log("Sample section-notes record:", JSON.stringify(sectionNotes[0]));
+    if (courses[0]) console.log("Sample courses record:", JSON.stringify(courses[0]));
   }
 
-  const crnKey = r => String(r.crn ?? r.CRN ?? "").trim();
-  const crsKey = r => `${r.subjectCode ?? subjectCode}-${r.courseNumber ?? r.crseNumb ?? ""}`;
+  const crnKey = r => String(r.crn ?? r.CRN ?? r.crnNumb ?? r.sectionCrn ?? r.id ?? "").trim();
+  const crsKey = r => `${r.subjectCode ?? r.subjCode ?? subjectCode}-${r.courseNumber ?? r.crseNumb ?? ""}`;
 
   const countsByCrn = indexByKey(sectionCounts, crnKey);
   const descByCrn = indexByKey(sectionDesc, crnKey);
@@ -166,13 +194,13 @@ async function fetchSubjectRows(termCode, subjectCode, logSampleKeys = false) {
   const semLabel = bannerTermToLabel(termCode);
   const rows = [];
 
-  for (const sec of Array.isArray(baseSections) ? baseSections : []) {
+  for (const sec of baseSections) {
     const crn = crnKey(sec);
     if (!crn) continue;
 
-    const subj = String(sec.subjectCode ?? subjectCode).trim();
+    const subj = String(sec.subjectCode ?? sec.subjCode ?? subjectCode).trim();
     const crseNum = String(sec.courseNumber ?? sec.crseNumb ?? "").trim();
-    const section = String(sec.seqNumb ?? sec.section ?? "").trim();
+    const section = String(sec.seqNumb ?? sec.section ?? sec.sectionNumber ?? "").trim();
     const division = SUBJECT_DIVISION_MAP[subj] || "Other";
 
     const cnt = (countsByCrn.get(crn) || [])[0] || {};
@@ -300,7 +328,6 @@ async function main() {
   let loggedSample = false;
 
   for (const termCode of terms) {
-    // Probe ACC first so closed/unpublished terms skip cleanly without failing the run
     let firstRows;
     try {
       firstRows = await fetchSubjectRows(termCode, KCC_SUBJECTS[0], !loggedSample);
