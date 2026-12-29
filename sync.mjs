@@ -1,6 +1,7 @@
 import { GoogleAuth } from "google-auth-library";
 
-const BASE_API = "https://www.sis.hawaii.edu:9350/crseavail/api";
+const BASE_ORIGIN = "https://www.sis.hawaii.edu:9350";
+const BASE_API = `${BASE_ORIGIN}/crseavail/api`;
 const CAMPUS_CODE = "KAU";
 const TARGET_SHEET_TAB = "Processed_Courses";
 
@@ -63,21 +64,34 @@ function getDefaultActiveTermCodes() {
   if (process.env.TARGET_TERMS && process.env.TARGET_TERMS.trim()) {
     return process.env.TARGET_TERMS.split(",").map(s => s.trim()).filter(Boolean);
   }
-  // Automatically sync current & upcoming Banner terms based on current date
+  // Match KCC semester windows so expired terms (e.g., Fall after Dec 18) are skipped
   const now = new Date();
   const y = now.getFullYear();
   const m = now.getMonth() + 1;
-  if (m <= 4) return [`${y}30`, `${y}40`, `${y + 1}10`];
-  if (m <= 7) return [`${y}40`, `${y + 1}10`, `${y + 1}30`];
-  return [`${y + 1}10`, `${y + 1}30`];
+  const d = now.getDate();
+
+  if (m <= 3 || (m === 4 && d <= 15)) return [`${y}30`];
+  if (m === 4 || (m === 5 && d <= 18)) return [`${y}30`, `${y}40`, `${y + 1}10`];
+  if (m <= 7 || (m === 8 && d <= 18)) return [`${y}40`, `${y + 1}10`];
+  if (m <= 10 || (m === 11 && d <= 15)) return [`${y + 1}10`];
+  if (m === 11 || (m === 12 && d <= 18)) return [`${y + 1}10`, `${y + 1}30`];
+  return [`${y + 1}30`];
 }
 
 async function fetchJson(endpoint, params) {
   const url = `${BASE_API}/${endpoint}?${new URLSearchParams(params).toString()}`;
   const res = await fetch(url, {
-    headers: { Accept: "application/json", "User-Agent": "KCC-Schedule-Sync/1.0" }
+    headers: {
+      Accept: "application/json",
+      Origin: BASE_ORIGIN,
+      Referer: `${BASE_ORIGIN}/crseavail/${params.termCode}/${params.campusCode}/${params.subjectCode}`,
+      "User-Agent": "Mozilla/5.0 (compatible; KCC-Schedule-Sync/1.0)"
+    }
   });
-  if (!res.ok) throw new Error(`${endpoint} HTTP ${res.status}`);
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`${endpoint} (${params.termCode}/${params.subjectCode}) HTTP ${res.status}: ${errText.slice(0, 200)}`);
+  }
   return res.json();
 }
 
@@ -175,7 +189,6 @@ async function fetchSubjectRows(termCode, subjectCode, logSampleKeys = false) {
     const beginTime = (mtgList[0]?.beginTime ?? mtgList[0]?.startTime ?? "").toString();
     const endTime = (mtgList[0]?.endTime ?? "").toString();
 
-    // Extract up to 3 distinct instructors across meeting rows
     const rawInstructors = [];
     for (const m of mtgList) {
       const list = Array.isArray(m.instructors) ? m.instructors : [m.instructorName ?? m.instructor];
@@ -284,13 +297,30 @@ async function main() {
   console.log(`Starting KCC sync for terms: ${terms.join(", ")}`);
 
   const allRows = [];
-  for (let t = 0; t < terms.length; t++) {
-    const termCode = terms[t];
-    // Fetch in small batches of 6 subjects to stay polite to UH's server
-    for (let i = 0; i < KCC_SUBJECTS.length; i += 6) {
-      const batch = KCC_SUBJECTS.slice(i, i + 6);
+  let loggedSample = false;
+
+  for (const termCode of terms) {
+    // Probe ACC first so closed/unpublished terms skip cleanly without failing the run
+    let firstRows;
+    try {
+      firstRows = await fetchSubjectRows(termCode, KCC_SUBJECTS[0], !loggedSample);
+      loggedSample = true;
+      allRows.push(...firstRows);
+    } catch (err) {
+      console.warn(`Skipping term ${termCode}: ${err.message}`);
+      continue;
+    }
+
+    const remainingSubjects = KCC_SUBJECTS.slice(1);
+    for (let i = 0; i < remainingSubjects.length; i += 6) {
+      const batch = remainingSubjects.slice(i, i + 6);
       const batchResults = await Promise.all(
-        batch.map((subj, idx) => fetchSubjectRows(termCode, subj, t === 0 && i === 0 && idx === 0))
+        batch.map(subj =>
+          fetchSubjectRows(termCode, subj, false).catch(err => {
+            console.warn(`Skipping ${termCode}/${subj}: ${err.message}`);
+            return [];
+          })
+        )
       );
       batchResults.forEach(r => allRows.push(...r));
     }
