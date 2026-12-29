@@ -4,6 +4,10 @@ const BASE_ORIGIN = "https://www.sis.hawaii.edu:9350";
 const BASE_API = `${BASE_ORIGIN}/crseavail/api`;
 const CAMPUS_CODE = "KAU";
 const TARGET_SHEET_TAB = "Processed_Courses";
+const USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+let SESSION_COOKIE = "";
 
 // Active KCC subjects from sis.hawaii.edu:9350/crseavail/
 const KCC_SUBJECTS = [
@@ -90,19 +94,45 @@ function unwrapList(payload) {
   return [];
 }
 
+async function initPortalSession() {
+  try {
+    const res = await fetch(`${BASE_ORIGIN}/crseavail/`, {
+      headers: {
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "User-Agent": USER_AGENT
+      }
+    });
+    const setCookies = typeof res.headers.getSetCookie === "function"
+      ? res.headers.getSetCookie()
+      : (res.headers.get("set-cookie") ? [res.headers.get("set-cookie")] : []);
+    SESSION_COOKIE = setCookies
+      .map(c => String(c).split(";")[0].trim())
+      .filter(Boolean)
+      .join("; ");
+  } catch (err) {
+    console.warn("Portal session warmup note:", err.message);
+  }
+}
+
 async function fetchJson(endpoint, params) {
   const url = `${BASE_API}/${endpoint}?${new URLSearchParams(params).toString()}`;
-  const res = await fetch(url, {
-    headers: {
-      Accept: "application/json",
-      Origin: BASE_ORIGIN,
-      Referer: `${BASE_ORIGIN}/crseavail/${params.termCode}/${params.campusCode}/${params.subjectCode}`,
-      "User-Agent": "Mozilla/5.0 (compatible; KCC-Schedule-Sync/1.0)"
-    }
-  });
+  const headers = {
+    Accept: "*/*",
+    Referer: `${BASE_ORIGIN}/crseavail/${params.termCode}/${params.campusCode}/${params.subjectCode}`,
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
+    "User-Agent": USER_AGENT,
+    "x-recaptcha-token": "undefined"
+  };
+  if (SESSION_COOKIE) {
+    headers.Cookie = SESSION_COOKIE;
+  }
+
+  const res = await fetch(url, { headers });
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(`${endpoint} (${params.termCode}/${params.subjectCode}) HTTP ${res.status}: ${errText.slice(0, 200)}`);
+    throw new Error(`${endpoint} (${params.termCode}/${params.subjectCode}) HTTP ${res.status}: ${errText.slice(0, 400)}`);
   }
   return res.json();
 }
@@ -290,6 +320,10 @@ async function fetchSubjectRows(termCode, subjectCode, logSampleKeys = false) {
 }
 
 async function writeRowsToGoogleSheet(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    throw new Error("Aborting Google Sheet write because 0 rows were fetched (existing sheet data preserved).");
+  }
+
   const sheetId = process.env.GOOGLE_SHEET_ID;
   const rawCreds = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
   if (!sheetId || !rawCreds) {
@@ -323,6 +357,7 @@ async function writeRowsToGoogleSheet(rows) {
 async function main() {
   const terms = getDefaultActiveTermCodes();
   console.log(`Starting KCC sync for terms: ${terms.join(", ")}`);
+  await initPortalSession();
 
   const allRows = [];
   let loggedSample = false;
