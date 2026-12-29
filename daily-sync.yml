@@ -1,0 +1,62 @@
+name: Daily KCC Course Availability Sync
+
+on:
+  schedule:
+    # 15:17 UTC = 5:17 AM HST (off-minute to avoid :00 scheduler congestion)
+    - cron: "17 15 * * *"
+  workflow_dispatch:
+    inputs:
+      term_codes:
+        description: "Optional comma-separated term codes (e.g., 202730 or 202710,202730)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  sync-courses:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Mask service account metadata in public logs
+        env:
+          SA_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          node -e '
+            const sa = JSON.parse(process.env.SA_JSON || "{}");
+            if (sa.client_email) console.log("::add-mask::" + sa.client_email);
+            if (sa.project_id) console.log("::add-mask::" + sa.project_id);
+            if (sa.private_key_id) console.log("::add-mask::" + sa.private_key_id);
+          '
+
+      - name: Fetch UH Class Availability & update Google Sheet
+        env:
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          TARGET_TERMS: ${{ github.event.inputs.term_codes }}
+        run: node sync.mjs
+
+      - name: Monthly keepalive commit (prevents 60-day cron pause)
+        if: github.event_name == 'schedule'
+        run: |
+          DAY=$(date -u +%d)
+          if [ "$DAY" = "01" ] || [ ! -f last-sync.txt ]; then
+            date -u +"Last synced: %Y-%m-%dT%H:%M:%SZ" > last-sync.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add last-sync.txt
+            git diff --cached --quiet || git commit -m "chore: monthly scheduler keepalive"
+            git push
+          fi
