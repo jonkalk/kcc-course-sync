@@ -12,6 +12,7 @@ const BASE_API = `${BASE_ORIGIN}/crseavail/api`;
 const LEGACY_AVAIL_URL = "https://www.sis.hawaii.edu/uhdad/avail.classes";
 const CAMPUS_CODE = "KAU";
 const COURSES_TAB = "Processed_Courses";
+const BASELINE_TAB = "Baseline_Courses";
 const PREREQS_TAB = "Section_Prereqs_Coreqs";
 const DIVISION_REF_TAB = "Division_Reference";
 const USER_AGENT =
@@ -19,7 +20,6 @@ const USER_AGENT =
 
 let SESSION_COOKIE = "";
 
-// Fallback subject list if dynamic subject discovery is unavailable
 const FALLBACK_KCC_SUBJECTS = [
   "ACC", "AMT", "ART", "BIOL", "BLAW", "BOT", "BUS", "CARP", "CHEM", "CM",
   "CULN", "ECED", "ECON", "EIMT", "ENG", "ENT", "ETRO", "FENG", "HAW", "HDFS",
@@ -614,6 +614,11 @@ function normalizePartOfTermCode(rawPtrm, startDateIso, endDateIso) {
   return "1";
 }
 
+function sameDateSpan(a, b) {
+  return String(a.Section_Start_Date || "") === String(b.Section_Start_Date || "") &&
+         String(a.Section_End_Date || "") === String(b.Section_End_Date || "");
+}
+
 // ==============================================================================
 // 4. FETCH RAW BANNER SUBJECT DATA & EXPAND TO MEETING-LEVEL ROWS
 // ==============================================================================
@@ -828,9 +833,9 @@ async function fetchSubjectRawRows(termCode, subjectCode, divisionMap) {
 }
 
 // ==============================================================================
-// 5. CROSS-LIST RECONSTRUCTION & UNION-FIND KEYS
+// 5. CROSS-LIST RECONSTRUCTION & UNION-FIND KEYS (DATE-RANGE STRICT)
 // ==============================================================================
-function reconstructCrossListsAndKeys(rows) {
+function reconstructCrossListsAndKeys(rows, baselineMap) {
   const n = rows.length;
   if (n === 0) return;
 
@@ -847,6 +852,8 @@ function reconstructCrossListsAndKeys(rows) {
   const cParent = Array.from({ length: m }, (_, i) => i);
   const cFind = i => (cParent[i] === i ? i : (cParent[i] = cFind(cParent[i])));
   const cUnion = (a, b) => {
+    // Never treat two sections with different start/end dates as the same cross-listed section
+    if (!sameDateSpan(uniqueCrnRows[a], uniqueCrnRows[b])) return;
     const ra = cFind(a);
     const rb = cFind(b);
     if (ra !== rb) cParent[rb] = ra;
@@ -860,6 +867,17 @@ function reconstructCrossListsAndKeys(rows) {
     courseToIndices.get(sec.Base_Course).push(idx);
   });
 
+  // 1. Honor explicit cross-list CRN pairings recorded in Baseline_Courses (if date spans match)
+  const canonSem = canonicalSemesterKey(rows[0].Semester);
+  const baseCrnGroups = baselineMap?.crossListGroupsByTerm?.get(canonSem) || [];
+  for (const crnGroup of baseCrnGroups) {
+    const presentIdxs = crnGroup.map(c => crnToIdx.get(c)).filter(idx => idx !== undefined);
+    for (let k = 1; k < presentIdxs.length; k++) {
+      cUnion(presentIdxs[0], presentIdxs[k]);
+    }
+  }
+
+  // 2. Parse explicit "Cross-listed with..." narrative notes
   uniqueCrnRows.forEach((sec, idx) => {
     const narr = sec.Section_Narr;
     if (!/cross[\s-]?list/i.test(narr)) return;
@@ -880,6 +898,7 @@ function reconstructCrossListsAndKeys(rows) {
       for (const cIdx of candidates) {
         if (cIdx === idx) continue;
         const other = uniqueCrnRows[cIdx];
+        if (!sameDateSpan(sec, other)) continue;
         const sameInst = sec.Instructor !== "TBA" && sec.Instructor === other.Instructor;
         const sharedSeatPool =
           sec.Max_Cap > 0 &&
@@ -893,10 +912,11 @@ function reconstructCrossListsAndKeys(rows) {
     }
   });
 
+  // 3. Shared seat-pool heuristic (requires matching date span)
   const poolBuckets = new Map();
   uniqueCrnRows.forEach((sec, idx) => {
     if (sec.Max_Cap > 0 && sec.Curr_Enroll + sec.Open_Seats < sec.Max_Cap) {
-      const key = `${sec.Part_Of_Term_Code}||${sec.Max_Cap}||${sec.Open_Seats}`;
+      const key = `${sec.Part_Of_Term_Code}||${sec.Section_Start_Date || ""}||${sec.Section_End_Date || ""}||${sec.Max_Cap}||${sec.Open_Seats}`;
       if (!poolBuckets.has(key)) poolBuckets.set(key, []);
       poolBuckets.get(key).push(idx);
     }
@@ -961,6 +981,7 @@ function reconstructCrossListsAndKeys(rows) {
     }
   }
 
+  // 4. Meeting-level Union-Find (strictly requires identical Section_Start_Date & Section_End_Date)
   const parent = Array.from({ length: n }, (_, i) => i);
   const findRoot = i => {
     const path = [];
@@ -972,6 +993,7 @@ function reconstructCrossListsAndKeys(rows) {
     return i;
   };
   const unionNodes = (i, j) => {
+    if (!sameDateSpan(rows[i], rows[j])) return;
     const ri = findRoot(i);
     const rj = findRoot(j);
     if (ri !== rj) parent[ri] = rj;
@@ -1029,6 +1051,7 @@ function reconstructCrossListsAndKeys(rows) {
     }
   });
 
+  // Simultaneous physical classroom cross-lists (must match exact date range too)
   const simulGroups = new Map();
   rows.forEach((r, idx) => {
     const bldg = String(r.bldg_raw || "").toUpperCase();
@@ -1044,7 +1067,18 @@ function reconstructCrossListsAndKeys(rows) {
       return;
     }
 
-    const key = `${r.Semester}||${inst}||${bldg}||${room}||${r.Days}||${r.Start_Minutes}||${r.End_Minutes}`;
+    const key = [
+      r.Semester,
+      inst,
+      bldg,
+      room,
+      r.Days,
+      r.Start_Minutes,
+      r.End_Minutes,
+      r.Section_Start_Date || "",
+      r.Section_End_Date || ""
+    ].join("||");
+
     if (!simulGroups.has(key)) simulGroups.set(key, []);
     simulGroups.get(key).push(idx);
   });
@@ -1062,8 +1096,33 @@ function reconstructCrossListsAndKeys(rows) {
 }
 
 // ==============================================================================
-// 6. COURSE CATEGORIZATION, OFFERING AGGREGATION & BASELINE DIFFING
+// 6. COURSE CATEGORIZATION, OFFERING AGGREGATION & BASELINE MERGE
 // ==============================================================================
+function mergeBaselineSecondaryInstructors(liveInstructorStr, baselineMatches) {
+  const liveParts = String(liveInstructorStr || "")
+    .split(" | ")
+    .map(s => s.trim())
+    .filter(s => s && s !== "TBA" && s !== "NA");
+
+  const combined = [...liveParts];
+
+  for (const bRow of baselineMatches) {
+    const baseParts = String(bRow.Instructor || "")
+      .split(" | ")
+      .map(s => s.trim())
+      .filter(s => s && s !== "TBA" && s !== "NA");
+
+    // Merge secondary/tertiary instructors (indices 1+) when CRNs match
+    for (const secInst of baseParts.slice(1)) {
+      if (!combined.some(existing => existing.toLowerCase() === secInst.toLowerCase())) {
+        combined.push(secInst);
+      }
+    }
+  }
+
+  return combined.length > 0 ? combined.join(" | ") : "TBA";
+}
+
 function processTermCourses(rawRows, baselineMap) {
   if (rawRows.length === 0) return [];
 
@@ -1200,8 +1259,9 @@ function processTermCourses(rawRows, baselineMap) {
     });
   }
 
-  reconstructCrossListsAndKeys(enriched);
+  reconstructCrossListsAndKeys(enriched, baselineMap);
 
+  // Include Section_Start_Date & Section_End_Date so any date-range difference keeps sections separate
   const grouped = new Map();
   for (const r of enriched) {
     const gKey = [
@@ -1211,7 +1271,9 @@ function processTermCourses(rawRows, baselineMap) {
       r.Room,
       r.Days,
       r.Start_Minutes ?? "NA",
-      r.End_Minutes ?? "NA"
+      r.End_Minutes ?? "NA",
+      r.Section_Start_Date || "",
+      r.Section_End_Date || ""
     ].join("||");
 
     if (!grouped.has(gKey)) grouped.set(gKey, []);
@@ -1285,18 +1347,23 @@ function processTermCourses(rawRows, baselineMap) {
     )];
     const attributes = allAttrs.join(":");
 
-    const allInsts = [...new Set(
+    const allLiveInsts = [...new Set(
       items.flatMap(i => String(i.Instructor || "").split(" | ").map(s => s.trim())).filter(s => s && s !== "TBA" && s !== "NA")
     )];
-    const instructor = allInsts.length > 0 ? allInsts.join(" | ") : "TBA";
+    const liveInstructor = allLiveInsts.length > 0 ? allLiveInsts.join(" | ") : "TBA";
 
     const pots = [...new Set(items.map(i => i.Part_Of_Term_Code).filter(Boolean))];
     const starts = items.map(i => i.Section_Start_Date).filter(Boolean).sort();
     const ends = items.map(i => i.Section_End_Date).filter(Boolean).sort();
     const crnJoined = uniqueCrns.length > 0 ? uniqueCrns.join(" / ") : "N/A";
 
+    // Match against Baseline_Courses (or Processed_Courses fallback for future terms)
     const canonSem = canonicalSemesterKey(first.Semester);
-    const baselineMatch = findBaselineForSection(baselineMap, canonSem, crnJoined, uniqueCrns, first.Days || "");
+    const baselineMatches = findBaselineMatchesForSection(baselineMap, canonSem, crnJoined, uniqueCrns, first.Days || "");
+    const baselineMatch = baselineMatches[0] || null;
+
+    // Merge secondary/co-instructors from Baseline_Courses when CRNs match
+    const instructor = mergeBaselineSecondaryInstructors(liveInstructor, baselineMatches);
 
     const origCategory = baselineMatch ? (baselineMatch.Orig_Category || baselineMatch.Course_Category) : first.Course_Category;
     const origBuilding = baselineMatch ? (baselineMatch.Orig_Building || baselineMatch.Building) : first.Building;
@@ -1355,11 +1422,17 @@ function processTermCourses(rawRows, baselineMap) {
     });
   }
 
+  // Carry over any baseline CRNs for this term that disappeared from live Banner with Is_Deleted = true
   const semCanon = canonicalSemesterKey(rawRows[0].Semester);
   const priorTermRows = baselineMap.byTerm.get(semCanon) || [];
+  const seenDeletedKeys = new Set();
   for (const prev of priorTermRows) {
+    if (String(prev.Is_Deleted || "").toUpperCase() === "TRUE") continue;
     const prevCrns = String(prev.CRN || "").match(/\b\d{5}\b/g) || [];
     if (prevCrns.length > 0 && !prevCrns.some(c => activeCrnsThisTerm.has(c))) {
+      const delKey = `${prev.CRN}||${prev.Days || ""}||${prev.Start_Minutes || ""}`;
+      if (seenDeletedKeys.has(delKey)) continue;
+      seenDeletedKeys.add(delKey);
       aggregated.push({
         ...prev,
         Is_Deleted: true
@@ -1381,17 +1454,37 @@ function processTermCourses(rawRows, baselineMap) {
   return aggregated;
 }
 
-function findBaselineForSection(baselineMap, canonSem, crnJoined, crnList, days) {
+function findBaselineMatchesForSection(baselineMap, canonSem, crnJoined, crnList, days) {
+  const matches = [];
+  const seen = new Set();
+  const addMatch = obj => {
+    if (!obj || seen.has(obj)) return;
+    seen.add(obj);
+    matches.push(obj);
+  };
+
   const exactKey = `${canonSem}||${crnJoined}||${days}`;
-  if (baselineMap.byExact.has(exactKey)) return baselineMap.byExact.get(exactKey);
+  if (baselineMap.byExact.has(exactKey)) {
+    addMatch(baselineMap.byExact.get(exactKey));
+  }
 
   for (const c of crnList) {
     const singleDayKey = `${canonSem}||${c}||${days}`;
-    if (baselineMap.bySingleCrnDay.has(singleDayKey)) return baselineMap.bySingleCrnDay.get(singleDayKey);
-    const singleAnyKey = `${canonSem}||${c}`;
-    if (baselineMap.bySingleCrn.has(singleAnyKey)) return baselineMap.bySingleCrn.get(singleAnyKey);
+    if (baselineMap.bySingleCrnDay.has(singleDayKey)) {
+      addMatch(baselineMap.bySingleCrnDay.get(singleDayKey));
+    }
   }
-  return null;
+
+  if (matches.length === 0) {
+    for (const c of crnList) {
+      const singleAnyKey = `${canonSem}||${c}`;
+      if (baselineMap.bySingleCrn.has(singleAnyKey)) {
+        addMatch(baselineMap.bySingleCrn.get(singleAnyKey));
+      }
+    }
+  }
+
+  return matches;
 }
 
 // ==============================================================================
@@ -1693,7 +1786,7 @@ function buildSectionPrereqRows(rawRows) {
 }
 
 // ==============================================================================
-// 8. GOOGLE SHEETS REFERENCE LOADERS, BASELINE SNAPSHOT & ATOMIC MERGE
+// 8. GOOGLE SHEETS REFERENCE LOADERS, BASELINE TAB & ATOMIC MERGE
 // ==============================================================================
 function getSheetsClient() {
   const sheetId = process.env.GOOGLE_SHEET_ID;
@@ -1706,6 +1799,34 @@ function getSheetsClient() {
     scopes: ["https://www.googleapis.com/auth/spreadsheets"]
   });
   return auth.getClient().then(client => ({ client, sheetId }));
+}
+
+async function ensureTabExists(client, sheetId, existingSheets, tabTitle, initialHeaders = null) {
+  const found = existingSheets.find(p => p && p.title === tabTitle);
+  if (found) return found.sheetId;
+
+  const res = await client.request({
+    url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}:batchUpdate`,
+    method: "POST",
+    data: {
+      requests: [{ addSheet: { properties: { title: tabTitle } } }]
+    }
+  });
+  const newGid = res.data.replies?.[0]?.addSheet?.properties?.sheetId;
+
+  if (Array.isArray(initialHeaders) && initialHeaders.length > 0) {
+    const encodedTab = encodeURIComponent(tabTitle);
+    await client.request({
+      url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodedTab}!A1?valueInputOption=USER_ENTERED`,
+      method: "PUT",
+      data: {
+        range: `${tabTitle}!A1`,
+        majorDimension: "ROWS",
+        values: [initialHeaders]
+      }
+    });
+  }
+  return newGid;
 }
 
 async function fetchDivisionReferenceMap(client, sheetId) {
@@ -1748,22 +1869,18 @@ async function fetchDivisionReferenceMap(client, sheetId) {
   return map;
 }
 
-async function fetchBaselineCoursesMap(client, sheetId) {
-  const byExact = new Map();
-  const bySingleCrnDay = new Map();
-  const bySingleCrn = new Map();
-  const byTerm = new Map();
-
-  const encodedTab = encodeURIComponent(COURSES_TAB);
+async function readSheetTabObjects(client, sheetId, tabTitle) {
+  const encodedTab = encodeURIComponent(tabTitle);
   try {
     const res = await client.request({
       url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodedTab}`,
       method: "GET"
     });
     const rows = Array.isArray(res.data.values) ? res.data.values : [];
-    if (rows.length < 2) return { byExact, bySingleCrnDay, bySingleCrn, byTerm };
+    if (rows.length < 2) return [];
 
     const headers = rows[0].map(h => String(h || "").trim());
+    const out = [];
     for (let r = 1; r < rows.length; r++) {
       const raw = rows[r] || [];
       if (raw.length === 0) continue;
@@ -1771,44 +1888,67 @@ async function fetchBaselineCoursesMap(client, sheetId) {
       headers.forEach((h, idx) => {
         if (h) obj[h] = raw[idx] !== undefined ? raw[idx] : "";
       });
-
-      const canonSem = canonicalSemesterKey(obj.Semester);
-      const crnStr = String(obj.CRN || "").trim();
-      const daysStr = String(obj.Days || "").trim();
-      if (!canonSem || !crnStr) continue;
-
-      if (!byTerm.has(canonSem)) byTerm.set(canonSem, []);
-      byTerm.get(canonSem).push(obj);
-
-      byExact.set(`${canonSem}||${crnStr}||${daysStr}`, obj);
-      for (const c of crnStr.match(/\b\d{5}\b/g) || []) {
-        if (!bySingleCrnDay.has(`${canonSem}||${c}||${daysStr}`)) {
-          bySingleCrnDay.set(`${canonSem}||${c}||${daysStr}`, obj);
-        }
-        if (!bySingleCrn.has(`${canonSem}||${c}`)) {
-          bySingleCrn.set(`${canonSem}||${c}`, obj);
-        }
-      }
+      if (obj.Semester && obj.CRN) out.push(obj);
     }
+    return out;
   } catch (err) {
-    console.warn(`Baseline snapshot note (${COURSES_TAB}):`, err.message);
+    console.warn(`Note reading ${tabTitle}:`, err.message);
+    return [];
   }
-
-  return { byExact, bySingleCrnDay, bySingleCrn, byTerm };
 }
 
-async function ensureTabExists(client, sheetId, existingSheets, tabTitle) {
-  const found = existingSheets.find(p => p && p.title === tabTitle);
-  if (found) return found.sheetId;
+async function fetchBaselineCoursesMap(client, sheetId, existingSheets) {
+  await ensureTabExists(client, sheetId, existingSheets, BASELINE_TAB, COURSES_HEADERS);
 
-  const res = await client.request({
-    url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}:batchUpdate`,
-    method: "POST",
-    data: {
-      requests: [{ addSheet: { properties: { title: tabTitle } } }]
+  const baselineTabRows = await readSheetTabObjects(client, sheetId, BASELINE_TAB);
+  const processedTabRows = await readSheetTabObjects(client, sheetId, COURSES_TAB);
+
+  const byExact = new Map();
+  const bySingleCrnDay = new Map();
+  const bySingleCrn = new Map();
+  const byTerm = new Map();
+  const crossListGroupsByTerm = new Map();
+
+  const termsInBaselineTab = new Set(baselineTabRows.map(r => canonicalSemesterKey(r.Semester)));
+
+  // Use Baseline_Courses as primary source; fall back to Processed_Courses for any future term not yet in Baseline_Courses
+  const combinedSourceRows = [
+    ...baselineTabRows,
+    ...processedTabRows.filter(r => !termsInBaselineTab.has(canonicalSemesterKey(r.Semester)))
+  ];
+
+  for (const obj of combinedSourceRows) {
+    const canonSem = canonicalSemesterKey(obj.Semester);
+    const crnStr = String(obj.CRN || "").trim();
+    const daysStr = String(obj.Days || "").trim();
+    if (!canonSem || !crnStr) continue;
+
+    if (!byTerm.has(canonSem)) byTerm.set(canonSem, []);
+    byTerm.get(canonSem).push(obj);
+
+    byExact.set(`${canonSem}||${crnStr}||${daysStr}`, obj);
+    const crnsInRow = crnStr.match(/\b\d{5}\b/g) || [];
+    if (crnsInRow.length > 1) {
+      if (!crossListGroupsByTerm.has(canonSem)) crossListGroupsByTerm.set(canonSem, []);
+      crossListGroupsByTerm.get(canonSem).push(crnsInRow);
     }
-  });
-  return res.data.replies?.[0]?.addSheet?.properties?.sheetId;
+
+    for (const c of crnsInRow) {
+      if (!bySingleCrnDay.has(`${canonSem}||${c}||${daysStr}`)) {
+        bySingleCrnDay.set(`${canonSem}||${c}||${daysStr}`, obj);
+      }
+      if (!bySingleCrn.has(`${canonSem}||${c}`)) {
+        bySingleCrn.set(`${canonSem}||${c}`, obj);
+      }
+    }
+  }
+
+  console.log(
+    `Loaded ${baselineTabRows.length} baseline rows from ${BASELINE_TAB}` +
+    (termsInBaselineTab.size > 0 ? ` (${[...termsInBaselineTab].join(", ")})` : "") + "."
+  );
+
+  return { byExact, bySingleCrnDay, bySingleCrn, byTerm, crossListGroupsByTerm };
 }
 
 async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newDataRows, replacedCanonicalTerms, isCoursesTab) {
@@ -1942,16 +2082,10 @@ async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newData
   }
 }
 
-async function writeAllToGoogleSheet(client, sheetId, processedCourses, processedPrereqs, gatheredTermCodes) {
+async function writeAllToGoogleSheet(client, sheetId, existingSheets, processedCourses, processedPrereqs, gatheredTermCodes) {
   if (!Array.isArray(processedCourses) || processedCourses.length === 0) {
     throw new Error("Aborting Google Sheet write because 0 processed rows were generated.");
   }
-
-  const metaRes = await client.request({
-    url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets(properties(sheetId,title))`,
-    method: "GET"
-  });
-  const existingSheets = (metaRes.data.sheets || []).map(s => s.properties);
 
   const coursesGid = await ensureTabExists(client, sheetId, existingSheets, COURSES_TAB);
   const prereqsGid = await ensureTabExists(client, sheetId, existingSheets, PREREQS_TAB);
@@ -1991,8 +2125,14 @@ async function main() {
   console.log(`Checking candidate KCC terms: ${candidateTerms.join(", ")}`);
 
   const { client, sheetId } = await getSheetsClient();
+  const metaRes = await client.request({
+    url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets(properties(sheetId,title))`,
+    method: "GET"
+  });
+  const existingSheets = (metaRes.data.sheets || []).map(s => s.properties);
+
   const divisionMap = await fetchDivisionReferenceMap(client, sheetId);
-  const baselineMap = await fetchBaselineCoursesMap(client, sheetId);
+  const baselineMap = await fetchBaselineCoursesMap(client, sheetId, existingSheets);
 
   const portalReachable = await initPortalSession();
   if (!portalReachable) {
@@ -2044,14 +2184,14 @@ async function main() {
       continue;
     }
 
-    const multiInstCrns = new Set(termRawRows.filter(r => r.Instructor_Count > 1).map(r => r.CRN));
     const processedCourses = processTermCourses(termRawRows, baselineMap);
     const processedPrereqs = usedFallback ? [] : buildSectionPrereqRows(termRawRows);
+    const coInstCount = processedCourses.filter(r => String(r.Instructor || "").includes(" | ")).length;
 
     console.log(
       `Term ${termCode} (${bannerTermToLabel(termCode)}${usedFallback ? " via :443 fallback" : ""}): ` +
-      `${processedCourses.length} processed offerings, ${processedPrereqs.length} prereq/coreq rules, ` +
-      `${multiInstCrns.size} CRNs with 2+ instructors.`
+      `${processedCourses.length} processed offerings (${coInstCount} with co-instructors), ` +
+      `${processedPrereqs.length} prereq/coreq rules.`
     );
 
     gatheredTermCodes.push(termCode);
@@ -2064,7 +2204,7 @@ async function main() {
     return;
   }
 
-  await writeAllToGoogleSheet(client, sheetId, allProcessedCourses, allProcessedPrereqs, gatheredTermCodes);
+  await writeAllToGoogleSheet(client, sheetId, existingSheets, allProcessedCourses, allProcessedPrereqs, gatheredTermCodes);
   console.log("Sync complete.");
 }
 
