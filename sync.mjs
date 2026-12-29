@@ -1,0 +1,307 @@
+import { GoogleAuth } from "google-auth-library";
+
+const BASE_API = "https://www.sis.hawaii.edu:9350/crseavail/api";
+const CAMPUS_CODE = "KAU";
+const TARGET_SHEET_TAB = "Processed_Courses";
+
+// Active KCC subjects from sis.hawaii.edu:9350/crseavail/
+const KCC_SUBJECTS = [
+  "ACC", "AMT", "ART", "BIOL", "BLAW", "BOT", "BUS", "CARP", "CHEM", "CM",
+  "CULN", "ECED", "ECON", "EIMT", "ENG", "ENT", "ETRO", "FENG", "HAW", "HDFS",
+  "HIST", "HLTH", "HOST", "HWST", "ICS", "IS", "MARE", "MATH", "MGT", "MUS",
+  "NURS", "PH", "PHIL", "PHYL", "PHYS", "PSY", "REL", "SCI", "SOC", "SP",
+  "SSCI", "SSM", "WELD"
+];
+
+// Subject -> KCC Division lookup (extend as needed)
+const SUBJECT_DIVISION_MAP = {
+  ACC: "Business & Hospitality", BUS: "Business & Hospitality",
+  BLAW: "Business & Hospitality", CULN: "Business & Hospitality",
+  ECON: "Business & Hospitality", ENT: "Business & Hospitality",
+  HOST: "Business & Hospitality", MGT: "Business & Hospitality",
+  AMT: "Trade Technology", CARP: "Trade Technology",
+  EIMT: "Trade Technology", ETRO: "Trade Technology",
+  FENG: "Trade Technology", WELD: "Trade Technology",
+  NURS: "Health Education", HLTH: "Health Education", PH: "Health Education",
+  BIOL: "Science & Mathematics", BOT: "Science & Mathematics",
+  CHEM: "Science & Mathematics", ICS: "Science & Mathematics",
+  MARE: "Science & Mathematics", MATH: "Science & Mathematics",
+  PHYL: "Science & Mathematics", PHYS: "Science & Mathematics",
+  SCI: "Science & Mathematics", SSM: "Science & Mathematics",
+  ART: "Language, Arts & Humanities", CM: "Language, Arts & Humanities",
+  ENG: "Language, Arts & Humanities", HAW: "Language, Arts & Humanities",
+  HIST: "Language, Arts & Humanities", HWST: "Language, Arts & Humanities",
+  MUS: "Language, Arts & Humanities", PHIL: "Language, Arts & Humanities",
+  REL: "Language, Arts & Humanities", SP: "Language, Arts & Humanities",
+  ECED: "Social Sciences", HDFS: "Social Sciences",
+  PSY: "Social Sciences", SOC: "Social Sciences", SSCI: "Social Sciences"
+};
+
+const OUTPUT_HEADERS = [
+  "Semester", "CRN", "Subject", "Course Number", "Section", "Division",
+  "Status", "Cross-List Info", "Credits", "Room/Location", "Days",
+  "Begin Time", "End Time", "Part of Term", "Section Start Date",
+  "Section End Date", "Current Total Enrollment", "Cross-List Total Enrollment",
+  "Total Seats Open", "Percent Full", "Primary Instructor First Name",
+  "Primary Instructor Last Name", "Second Instructor First Name",
+  "Second Instructor Last Name", "Third Instructor First Name",
+  "Third Instructor Last Name", "Course Prereq", "Course Coreq",
+  "Section Prereq", "Section Coreq", "Section Narrative", "Attributes"
+];
+
+function bannerTermToLabel(termCode) {
+  // Banner term codes: YYYY10 = Fall (next cal year), YYYY30 = Spring, YYYY40 = Summer
+  const yr = Number(String(termCode).slice(0, 4));
+  const suffix = String(termCode).slice(4);
+  if (suffix === "30") return `Spring ${yr}`;
+  if (suffix === "40") return `Summer ${yr}`;
+  if (suffix === "10") return `Fall ${yr - 1}`;
+  return String(termCode);
+}
+
+function getDefaultActiveTermCodes() {
+  if (process.env.TARGET_TERMS && process.env.TARGET_TERMS.trim()) {
+    return process.env.TARGET_TERMS.split(",").map(s => s.trim()).filter(Boolean);
+  }
+  // Automatically sync current & upcoming Banner terms based on current date
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = now.getMonth() + 1;
+  if (m <= 4) return [`${y}30`, `${y}40`, `${y + 1}10`];
+  if (m <= 7) return [`${y}40`, `${y + 1}10`, `${y + 1}30`];
+  return [`${y + 1}10`, `${y + 1}30`];
+}
+
+async function fetchJson(endpoint, params) {
+  const url = `${BASE_API}/${endpoint}?${new URLSearchParams(params).toString()}`;
+  const res = await fetch(url, {
+    headers: { Accept: "application/json", "User-Agent": "KCC-Schedule-Sync/1.0" }
+  });
+  if (!res.ok) throw new Error(`${endpoint} HTTP ${res.status}`);
+  return res.json();
+}
+
+function splitInstructorName(rawName) {
+  const s = String(rawName || "").trim();
+  if (!s) return ["", ""];
+  if (s.includes(",")) {
+    const [last, first] = s.split(",").map(p => p.trim());
+    return [first || "", last || ""];
+  }
+  const parts = s.split(/\s+/);
+  if (parts.length === 1) return ["", parts[0]];
+  return [parts.slice(0, -1).join(" "), parts[parts.length - 1]];
+}
+
+function indexByKey(arr, keyFn) {
+  const map = new Map();
+  for (const item of Array.isArray(arr) ? arr : []) {
+    const k = keyFn(item);
+    if (!k) continue;
+    if (!map.has(k)) map.set(k, []);
+    map.get(k).push(item);
+  }
+  return map;
+}
+
+async function fetchSubjectRows(termCode, subjectCode, logSampleKeys = false) {
+  const params = { termCode, subjectCode, campusCode: CAMPUS_CODE };
+  const [
+    baseSections,
+    sectionCounts,
+    sectionDesc,
+    sectionNotes,
+    sectionAttrib,
+    meetings,
+    courses,
+    ptrmDates,
+    courseDesc
+  ] = await Promise.all([
+    fetchJson("base-section", params),
+    fetchJson("section-counts", params).catch(() => []),
+    fetchJson("section-desc", params).catch(() => []),
+    fetchJson("section-notes", params).catch(() => []),
+    fetchJson("section-attrib", params).catch(() => []),
+    fetchJson("meetings", params).catch(() => []),
+    fetchJson("courses", params).catch(() => []),
+    fetchJson("ptrm-dates", params).catch(() => []),
+    fetchJson("course-desc", params).catch(() => [])
+  ]);
+
+  if (logSampleKeys && Array.isArray(baseSections) && baseSections.length > 0) {
+    console.log("Sample base-section keys:", Object.keys(baseSections[0]));
+    if (sectionCounts[0]) console.log("Sample section-counts keys:", Object.keys(sectionCounts[0]));
+    if (meetings[0]) console.log("Sample meetings keys:", Object.keys(meetings[0]));
+    if (ptrmDates[0]) console.log("Sample ptrm-dates keys:", Object.keys(ptrmDates[0]));
+    if (sectionAttrib[0]) console.log("Sample section-attrib keys:", Object.keys(sectionAttrib[0]));
+    if (sectionNotes[0]) console.log("Sample section-notes keys:", Object.keys(sectionNotes[0]));
+  }
+
+  const crnKey = r => String(r.crn ?? r.CRN ?? "").trim();
+  const crsKey = r => `${r.subjectCode ?? subjectCode}-${r.courseNumber ?? r.crseNumb ?? ""}`;
+
+  const countsByCrn = indexByKey(sectionCounts, crnKey);
+  const descByCrn = indexByKey(sectionDesc, crnKey);
+  const notesByCrn = indexByKey(sectionNotes, crnKey);
+  const attribByCrn = indexByKey(sectionAttrib, crnKey);
+  const meetingsByCrn = indexByKey(meetings, crnKey);
+  const ptrmByCode = indexByKey(ptrmDates, r => String(r.ptrmCode ?? r.partOfTerm ?? "").trim());
+  const courseByCode = indexByKey(courses, crsKey);
+  const courseDescByCode = indexByKey(courseDesc, crsKey);
+
+  const semLabel = bannerTermToLabel(termCode);
+  const rows = [];
+
+  for (const sec of Array.isArray(baseSections) ? baseSections : []) {
+    const crn = crnKey(sec);
+    if (!crn) continue;
+
+    const subj = String(sec.subjectCode ?? subjectCode).trim();
+    const crseNum = String(sec.courseNumber ?? sec.crseNumb ?? "").trim();
+    const section = String(sec.seqNumb ?? sec.section ?? "").trim();
+    const division = SUBJECT_DIVISION_MAP[subj] || "Other";
+
+    const cnt = (countsByCrn.get(crn) || [])[0] || {};
+    const enrolled = Number(cnt.enrolled ?? cnt.actualEnrollment ?? cnt.seatsFilled ?? 0);
+    const openSeats = Number(cnt.seatsAvail ?? cnt.seatsAvailable ?? cnt.openSeats ?? 0);
+    const maxCap = Number(cnt.maxEnrollment ?? cnt.capacity ?? (enrolled + openSeats));
+    const pctFull = maxCap > 0 ? Math.round((enrolled / maxCap) * 100) : 0;
+
+    const mtgList = meetingsByCrn.get(crn) || [];
+    const rooms = [...new Set(mtgList.map(m =>
+      [m.bldgCode ?? m.building, m.roomCode ?? m.room].filter(Boolean).join(" ").trim()
+    ).filter(Boolean))].join(" / ");
+    const days = mtgList.map(m => m.days ?? m.meetingDays ?? "").filter(Boolean).join(" / ");
+    const beginTime = (mtgList[0]?.beginTime ?? mtgList[0]?.startTime ?? "").toString();
+    const endTime = (mtgList[0]?.endTime ?? "").toString();
+
+    // Extract up to 3 distinct instructors across meeting rows
+    const rawInstructors = [];
+    for (const m of mtgList) {
+      const list = Array.isArray(m.instructors) ? m.instructors : [m.instructorName ?? m.instructor];
+      for (const inst of list) {
+        const name = typeof inst === "object" && inst !== null
+          ? (inst.fullName || `${inst.firstName || ""} ${inst.lastName || ""}`.trim())
+          : String(inst || "").trim();
+        if (name && !rawInstructors.includes(name)) rawInstructors.push(name);
+      }
+    }
+    const [pFirst, pLast] = splitInstructorName(rawInstructors[0]);
+    const [sFirst, sLast] = splitInstructorName(rawInstructors[1]);
+    const [tFirst, tLast] = splitInstructorName(rawInstructors[2]);
+
+    const ptrm = String(sec.ptrmCode ?? sec.partOfTerm ?? "").trim();
+    const ptrmInfo = (ptrmByCode.get(ptrm) || [])[0] || {};
+    const startDate = String(sec.startDate ?? ptrmInfo.startDate ?? "").trim();
+    const endDate = String(sec.endDate ?? ptrmInfo.endDate ?? "").trim();
+
+    const attrs = (attribByCrn.get(crn) || [])
+      .map(a => a.attrCode ?? a.attributeCode ?? a.code ?? "")
+      .filter(Boolean)
+      .join(", ");
+
+    const narrative = [
+      ...(descByCrn.get(crn) || []).map(d => d.description ?? d.text ?? ""),
+      ...(notesByCrn.get(crn) || []).map(n => n.note ?? n.text ?? n.comment ?? "")
+    ].filter(Boolean).join(" | ");
+
+    const cKey = `${subj}-${crseNum}`;
+    const cMeta = (courseByCode.get(cKey) || [])[0] || {};
+    const cDescMeta = (courseDescByCode.get(cKey) || [])[0] || {};
+
+    rows.push([
+      semLabel,
+      crn,
+      subj,
+      crseNum,
+      section,
+      division,
+      "Active",
+      String(sec.crossListGroup ?? cnt.xlstGroup ?? ""),
+      sec.creditHours ?? sec.credits ?? cMeta.creditHours ?? "",
+      rooms || "TBA",
+      days || "TBA",
+      beginTime,
+      endTime,
+      ptrm,
+      startDate,
+      endDate,
+      enrolled,
+      cnt.xlstEnrolled ?? "",
+      openSeats,
+      `${pctFull}%`,
+      pFirst,
+      pLast,
+      sFirst,
+      sLast,
+      tFirst,
+      tLast,
+      String(cMeta.prereqText ?? cDescMeta.prerequisites ?? ""),
+      String(cMeta.coreqText ?? cDescMeta.corequisites ?? ""),
+      String(sec.sectionPrereq ?? ""),
+      String(sec.sectionCoreq ?? ""),
+      narrative,
+      attrs
+    ]);
+  }
+
+  return rows;
+}
+
+async function writeRowsToGoogleSheet(rows) {
+  const sheetId = process.env.GOOGLE_SHEET_ID;
+  const rawCreds = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
+  if (!sheetId || !rawCreds) {
+    throw new Error("Missing GOOGLE_SHEET_ID or GOOGLE_SERVICE_ACCOUNT_JSON environment variable.");
+  }
+
+  const auth = new GoogleAuth({
+    credentials: JSON.parse(rawCreds),
+    scopes: ["https://www.googleapis.com/auth/spreadsheets"]
+  });
+  const client = await auth.getClient();
+
+  const encodedTab = encodeURIComponent(TARGET_SHEET_TAB);
+  await client.request({
+    url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodedTab}:clear`,
+    method: "POST"
+  });
+
+  const allValues = [OUTPUT_HEADERS, ...rows];
+  await client.request({
+    url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodedTab}!A1?valueInputOption=USER_ENTERED`,
+    method: "PUT",
+    data: {
+      range: `${TARGET_SHEET_TAB}!A1`,
+      majorDimension: "ROWS",
+      values: allValues
+    }
+  });
+}
+
+async function main() {
+  const terms = getDefaultActiveTermCodes();
+  console.log(`Starting KCC sync for terms: ${terms.join(", ")}`);
+
+  const allRows = [];
+  for (let t = 0; t < terms.length; t++) {
+    const termCode = terms[t];
+    // Fetch in small batches of 6 subjects to stay polite to UH's server
+    for (let i = 0; i < KCC_SUBJECTS.length; i += 6) {
+      const batch = KCC_SUBJECTS.slice(i, i + 6);
+      const batchResults = await Promise.all(
+        batch.map((subj, idx) => fetchSubjectRows(termCode, subj, t === 0 && i === 0 && idx === 0))
+      );
+      batchResults.forEach(r => allRows.push(...r));
+    }
+  }
+
+  console.log(`Fetched ${allRows.length} total sections. Writing to Google Sheet...`);
+  await writeRowsToGoogleSheet(allRows);
+  console.log("Sync complete.");
+}
+
+main().catch(err => {
+  console.error("Sync failed:", err.message);
+  process.exit(1);
+});
