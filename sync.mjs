@@ -36,7 +36,7 @@ const COURSES_HEADERS = [
   "Instructor", "Attributes", "CrossList_Key", "Part_Of_Term_Code",
   "Section_Start_Date", "Section_End_Date", "Orig_Category", "Orig_Building",
   "Orig_Room", "Orig_Start_Min", "Orig_End_Min", "Orig_Days",
-  "Orig_Instructor", "Is_Moved", "Is_Deleted"
+  "Orig_Instructor", "Is_Moved", "Is_Deleted", "Waitlist"
 ];
 
 const PREREQS_HEADERS = [
@@ -292,12 +292,21 @@ function parseLegacyAvailHtml(html, termCode, subjectCode, divisionMap) {
   const semLabel = bannerTermToLabel(termCode);
   const rowsOut = [];
   const trRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
-  let trMatch;
+let trMatch;
   let currentSec = null;
+  let wlHeaderIdx = -1;
 
   while ((trMatch = trRegex.exec(html)) !== null) {
     const trHtml = trMatch[1];
-    if (/<th\b/i.test(trHtml)) continue;
+    if (/<th\b/i.test(trHtml)) {
+      const thMatches = [...trHtml.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/gi)];
+      if (thMatches.length > 0) {
+        const thLabels = thMatches.map(m => stripHtmlTags(m[1]).toLowerCase());
+        const foundWl = thLabels.findIndex(lbl => lbl.includes("wait"));
+        if (foundWl !== -1) wlHeaderIdx = foundWl;
+      }
+      continue;
+    }
 
     const tdMatches = [...trHtml.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)];
     if (tdMatches.length < 7) continue;
@@ -407,6 +416,9 @@ function parseLegacyAvailHtml(html, termCode, subjectCode, divisionMap) {
         Open_Seats: mtg.openSeats,
         Max_Cap: maxCap,
         Pct_Full: maxCap > 0 ? Math.round((mtg.currEnroll / maxCap) * 100) : 0,
+        Waitlist_Count: (wlHeaderIdx >= 0 && cells[wlHeaderIdx] !== undefined && /^-?\d+$/.test(cells[wlHeaderIdx].trim()))
+          ? Math.max(0, Number(cells[wlHeaderIdx].trim()))
+          : 0,
         Instructor: mtg.instructor,
         Instructor_Count: mtg.instructor !== "TBA" ? 1 : 0,
         Attributes: attrBadges.join(":"),
@@ -708,10 +720,19 @@ async function fetchSubjectRawRows(termCode, subjectCode, divisionMap) {
     const division = divisionMap.get(normCourseCode(baseCourse, false)) ?? "";
 
     const cnt = (countsByCrn.get(crn) || [])[0] || {};
-    const currEnroll = Number(cnt.enrl ?? cnt.enrolled ?? 0);
-    const openSeats = Number(cnt.seatsAvail ?? cnt.openSeats ?? 0);
-    const maxCap = Number(cnt.maxEnrl ?? cnt.maxEnrollment ?? (currEnroll + openSeats));
-    const pctFull = maxCap > 0 ? Math.round((currEnroll / maxCap) * 100) : 0;
+        Curr_Enroll: currEnroll,
+        Open_Seats: openSeats,
+        Max_Cap: maxCap,
+        Pct_Full: pctFull,
+        Waitlist_Count: waitlistCount,
+    const rawWaitCount =
+      cnt.waitCount ?? cnt.waitEnrl ?? cnt.waitEnrolled ?? cnt.waitlist ?? cnt.waitListed ?? cnt.waitListCount ??
+      sec.ssbsectWaitCount ?? sec.waitCount ?? sec.waitEnrl ?? sec.waitlist;
+    const waitlistCount = rawWaitCount !== undefined && rawWaitCount !== null && String(rawWaitCount).trim() !== ""
+      ? Math.max(0, Number(rawWaitCount) || 0)
+      : (cnt.waitCap !== undefined && cnt.waitAvail !== undefined)
+        ? Math.max(0, (Number(cnt.waitCap) || 0) - (Number(cnt.waitAvail) || 0))
+        : 0;
 
     const mtgList = (meetingsByCrn.get(crn) || []).sort(
       (a, b) => Number(a.meetNo ?? 0) - Number(b.meetNo ?? 0)
@@ -1330,8 +1351,12 @@ function processTermCourses(rawRows, baselineMap) {
       : Math.round(openVals.reduce((s, v) => s + v, 0));
 
     const pctByCrn = new Map();
+    const wlByCrn = new Map();
     for (const it of items) {
       if (!pctByCrn.has(it.CRN)) pctByCrn.set(it.CRN, it.Pct_Full);
+      const prevWl = wlByCrn.get(it.CRN) ?? -Infinity;
+      const curWl = Number(it.Waitlist_Count ?? 0);
+      if (curWl > prevWl) wlByCrn.set(it.CRN, curWl);
     }
     const pctVals = [...pctByCrn.values()];
     const percentFull = isSharedCapPool && capVals[0] > 0
@@ -1339,6 +1364,7 @@ function processTermCourses(rawRows, baselineMap) {
       : pctVals.length > 0
         ? Math.round(pctVals.reduce((s, v) => s + v, 0) / pctVals.length)
         : 0;
+    const waitlist = Math.round([...wlByCrn.values()].reduce((s, v) => s + v, 0));
 
     const credits = Math.max(0, ...items.map(i => i.Credits || 0));
 
@@ -1418,7 +1444,8 @@ function processTermCourses(rawRows, baselineMap) {
       Orig_Days: origDays,
       Orig_Instructor: origInstructor,
       Is_Moved: isMoved,
-      Is_Deleted: false
+      Is_Deleted: false,
+      Waitlist: waitlist
     });
   }
 
@@ -2027,7 +2054,8 @@ async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newData
           obj.Orig_Days,
           obj.Orig_Instructor,
           obj.Is_Moved,
-          obj.Is_Deleted
+          obj.Is_Deleted,
+          obj.Waitlist ?? 0
         ];
       })
     : newDataRows;
@@ -2055,7 +2083,7 @@ async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newData
   if (typeof gid === "number" && combinedValues.length > 1) {
     const totalRows = combinedValues.length;
     const textCols = isCoursesTab ? [9, 10, 23] : [2, 4];
-    const numCols = isCoursesTab ? [0, 11, 12, 13, 14, 16, 17, 29, 30] : [9];
+    const numCols = isCoursesTab ? [0, 11, 12, 13, 14, 16, 17, 29, 30, 35] : [9];
 
     const formatRequests = [
       ...textCols.map(colIdx => ({
