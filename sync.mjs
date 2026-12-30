@@ -837,6 +837,7 @@ async function fetchSubjectRawRows(termCode, subjectCode, divisionMap) {
         Open_Seats: openSeats,
         Max_Cap: maxCap,
         Pct_Full: pctFull,
+        Waitlist_Count: waitlistCount,
         Instructor: instructorStr,
         Instructor_Count: instructors.length,
         Attributes: attrsColon,
