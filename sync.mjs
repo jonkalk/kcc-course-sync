@@ -720,11 +720,15 @@ async function fetchSubjectRawRows(termCode, subjectCode, divisionMap) {
     const division = divisionMap.get(normCourseCode(baseCourse, false)) ?? "";
 
     const cnt = (countsByCrn.get(crn) || [])[0] || {};
-        Curr_Enroll: currEnroll,
-        Open_Seats: openSeats,
-        Max_Cap: maxCap,
-        Pct_Full: pctFull,
-        Waitlist_Count: waitlistCount,
+    if (Number(cnt.seatsAvail ?? cnt.openSeats ?? 1) <= 0 && !globalThis._loggedSampleCnt) {
+      globalThis._loggedSampleCnt = true;
+      console.log("SAMPLE FULL SECTION COUNTS JSON:", JSON.stringify(cnt));
+      console.log("SAMPLE FULL BASE SECTION JSON:", JSON.stringify(sec));
+    }
+    const currEnroll = Number(cnt.enrl ?? cnt.enrolled ?? 0);
+    const openSeats = Number(cnt.seatsAvail ?? cnt.openSeats ?? 0);
+    const maxCap = Number(cnt.maxEnrl ?? cnt.maxEnrollment ?? (currEnroll + openSeats));
+    const pctFull = maxCap > 0 ? Math.round((currEnroll / maxCap) * 100) : 0;
     const rawWaitCount =
       cnt.waitCount ?? cnt.waitEnrl ?? cnt.waitEnrolled ?? cnt.waitlist ?? cnt.waitListed ?? cnt.waitListCount ??
       sec.ssbsectWaitCount ?? sec.waitCount ?? sec.waitEnrl ?? sec.waitlist;
