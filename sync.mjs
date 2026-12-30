@@ -1,5 +1,6 @@
 import { GoogleAuth } from "google-auth-library";
 import dns from "node:dns";
+import http from "node:http";
 import https from "node:https";
 
 // Prefer IPv4 first (GitHub Actions runners often fail IPv6 handshakes to UH servers)
@@ -131,24 +132,37 @@ function formatFetchError(err) {
 function httpsGetWithRetry(targetUrl, headers = {}, retries = 2, timeoutMs = 20000, maxRedirects = 5) {
   return new Promise((resolve, reject) => {
     const attempt = (currentUrl, triesLeft, redirectsLeft) => {
-      const u = new URL(currentUrl);
-      const req = https.request(
-        {
-          protocol: u.protocol,
-          hostname: u.hostname,
-          port: u.port || 443,
-          path: `${u.pathname}${u.search}`,
-          method: "GET",
-          family: 4,
-          rejectUnauthorized: false,
-          ciphers: "DEFAULT:@SECLEVEL=0",
-          headers: {
-            "User-Agent": USER_AGENT,
-            Connection: "close",
-            ...headers
-          }
-        },
-        res => {
+      let u;
+      try {
+        u = new URL(currentUrl);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+
+      const isHttp = u.protocol === "http:";
+      const transport = isHttp ? http : https;
+      const reqOptions = {
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port || (isHttp ? 80 : 443),
+        path: `${u.pathname}${u.search}`,
+        method: "GET",
+        family: 4,
+        headers: {
+          "User-Agent": USER_AGENT,
+          Connection: "close",
+          ...headers
+        }
+      };
+      if (!isHttp) {
+        reqOptions.rejectUnauthorized = false;
+        reqOptions.ciphers = "DEFAULT:@SECLEVEL=0";
+      }
+
+      let req;
+      try {
+        req = transport.request(reqOptions, res => {
           const status = res.statusCode || 0;
           if ([301, 302, 303, 307, 308].includes(status) && res.headers.location && redirectsLeft > 0) {
             res.resume();
@@ -169,12 +183,20 @@ function httpsGetWithRetry(targetUrl, headers = {}, retries = 2, timeoutMs = 200
             resolve({
               status,
               ok: status >= 200 && status < 300,
+              finalUrl: currentUrl,
               setCookies,
               text: body
             });
           });
+        });
+      } catch (err) {
+        if (triesLeft > 0) {
+          setTimeout(() => attempt(currentUrl, triesLeft - 1, redirectsLeft), 800);
+        } else {
+          reject(err);
         }
-      );
+        return;
+      }
 
       req.setTimeout(timeoutMs, () => {
         req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
@@ -1185,8 +1207,9 @@ async function fetchUhOnlineTermRows(termCode, divisionMap = null) {
     `${UH_ONLINE_BASE_URL}?term=${encodeURIComponent(termCode)}&campus=ALL&subject=ALL`
   ];
 
-  let lastHtml = "";
+let lastHtml = "";
   let lastStatus = 0;
+  let lastFinalUrl = "";
 
   for (const url of candidateUrls) {
     const res = await httpsGetWithRetry(
@@ -1197,6 +1220,7 @@ async function fetchUhOnlineTermRows(termCode, divisionMap = null) {
     );
     lastStatus = res.status;
     lastHtml = res.text || "";
+    lastFinalUrl = res.finalUrl || url;
     if (!res.ok) continue;
 
     const rawRows = parseUhOnlineHtml(lastHtml, termCode);
@@ -1215,7 +1239,7 @@ async function fetchUhOnlineTermRows(termCode, divisionMap = null) {
   )].slice(0, 6);
 
   console.log(
-    `UH Online diagnostic (${termCode}): status=${lastStatus}, bytes=${lastHtml.length}, ` +
+    `UH Online diagnostic (${termCode}): status=${lastStatus}, url="${lastFinalUrl}", bytes=${lastHtml.length}, ` +
     `tr=${trCount}, td=${tdCount}, cards=${cardCount}, title="${pageTitle}"` +
     (apiHints.length > 0 ? `, endpoints=[${apiHints.join(", ")}]` : "")
   );
