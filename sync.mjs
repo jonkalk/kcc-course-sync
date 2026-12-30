@@ -10,8 +10,10 @@ if (typeof dns.setDefaultResultOrder === "function") {
 const BASE_ORIGIN = "https://www.sis.hawaii.edu:9350";
 const BASE_API = `${BASE_ORIGIN}/crseavail/api`;
 const LEGACY_AVAIL_URL = "https://www.sis.hawaii.edu/uhdad/avail.classes";
+const UH_ONLINE_BASE_URL = "https://www.uhonline.hawaii.edu/courses";
 const CAMPUS_CODE = "KAU";
 const COURSES_TAB = "Processed_Courses";
+const SYSTEM_ONLINE_TAB = "System_Online_Offerings";
 const BASELINE_TAB = "Baseline_Courses";
 const PREREQS_TAB = "Section_Prereqs_Coreqs";
 const DIVISION_REF_TAB = "Division_Reference";
@@ -37,6 +39,15 @@ const COURSES_HEADERS = [
   "Section_Start_Date", "Section_End_Date", "Orig_Category", "Orig_Building",
   "Orig_Room", "Orig_Start_Min", "Orig_End_Min", "Orig_Days",
   "Orig_Instructor", "Is_Moved", "Is_Deleted", "Waitlist"
+];
+
+const SYSTEM_ONLINE_HEADERS = [
+  "Course_ID", "Semester", "Course_Category", "Division", "Building", "Room",
+  "Course", "Base_Course_List", "Course_Alpha", "Section", "CRN",
+  "Enrollment", "Open_Seats", "Percent_Full", "Credits", "Days",
+  "Start_Minutes", "End_Minutes", "Start_Time_Str", "End_Time_Str",
+  "Instructor", "Attributes", "CrossList_Key", "Part_Of_Term_Code",
+  "Section_Start_Date", "Section_End_Date"
 ];
 
 const PREREQS_HEADERS = [
@@ -100,7 +111,7 @@ function getCandidateTermCodes() {
 }
 
 // ==============================================================================
-// 2. NETWORK LAYER (IPv4 + RELAXED TLS + RETRIES) & PORTAL FETCHERS
+// 2. NETWORK LAYER (IPv4 + RELAXED TLS + REDIRECTS + RETRIES) & PORTAL FETCHERS
 // ==============================================================================
 function formatFetchError(err) {
   if (!err) return "Unknown error";
@@ -117,10 +128,10 @@ function formatFetchError(err) {
   return parts.join(" -> ");
 }
 
-function httpsGetWithRetry(targetUrl, headers = {}, retries = 2, timeoutMs = 20000) {
+function httpsGetWithRetry(targetUrl, headers = {}, retries = 2, timeoutMs = 20000, maxRedirects = 5) {
   return new Promise((resolve, reject) => {
-    const attempt = triesLeft => {
-      const u = new URL(targetUrl);
+    const attempt = (currentUrl, triesLeft, redirectsLeft) => {
+      const u = new URL(currentUrl);
       const req = https.request(
         {
           protocol: u.protocol,
@@ -138,6 +149,14 @@ function httpsGetWithRetry(targetUrl, headers = {}, retries = 2, timeoutMs = 200
           }
         },
         res => {
+          const status = res.statusCode || 0;
+          if ([301, 302, 303, 307, 308].includes(status) && res.headers.location && redirectsLeft > 0) {
+            res.resume();
+            const nextUrl = new URL(res.headers.location, currentUrl).toString();
+            attempt(nextUrl, triesLeft, redirectsLeft - 1);
+            return;
+          }
+
           const chunks = [];
           res.on("data", chunk => chunks.push(chunk));
           res.on("end", () => {
@@ -148,8 +167,8 @@ function httpsGetWithRetry(targetUrl, headers = {}, retries = 2, timeoutMs = 200
                 ? [res.headers["set-cookie"]]
                 : [];
             resolve({
-              status: res.statusCode || 0,
-              ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300,
+              status,
+              ok: status >= 200 && status < 300,
               setCookies,
               text: body
             });
@@ -163,7 +182,7 @@ function httpsGetWithRetry(targetUrl, headers = {}, retries = 2, timeoutMs = 200
 
       req.on("error", err => {
         if (triesLeft > 0) {
-          setTimeout(() => attempt(triesLeft - 1), 800);
+          setTimeout(() => attempt(currentUrl, triesLeft - 1, redirectsLeft), 800);
         } else {
           reject(err);
         }
@@ -172,7 +191,7 @@ function httpsGetWithRetry(targetUrl, headers = {}, retries = 2, timeoutMs = 200
       req.end();
     };
 
-    attempt(retries);
+    attempt(targetUrl, retries, maxRedirects);
   });
 }
 
@@ -274,14 +293,18 @@ function stripHtmlTags(html) {
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
     .replace(/&quot;/gi, '"')
-    .replace(/&#39;/g, "'")
+    .replace(/&#39;/gi, "'")
     .replace(/[ \t]+/g, " ")
     .trim();
 }
 
 function parseShortMmDdToIso(mmdd, termCode) {
-  const m = String(mmdd || "").trim().match(/^(\d{1,2})\/(\d{1,2})$/);
+  const m = String(mmdd || "").trim().match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?$/);
   if (!m) return "";
+  if (m[3]) {
+    const yr = m[3].length === 2 ? `20${m[3]}` : m[3];
+    return `${yr}-${m[1].padStart(2, "0")}-${m[2].padStart(2, "0")}`;
+  }
   const bannerYear = Number(String(termCode).slice(0, 4));
   const suffix = String(termCode).slice(4);
   const calYear = suffix === "10" ? bannerYear - 1 : bannerYear;
@@ -292,7 +315,7 @@ function parseLegacyAvailHtml(html, termCode, subjectCode, divisionMap) {
   const semLabel = bannerTermToLabel(termCode);
   const rowsOut = [];
   const trRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
-let trMatch;
+  let trMatch;
   let currentSec = null;
   let wlHeaderIdx = -1;
 
@@ -486,6 +509,410 @@ async function fetchTermViaLegacyAvailFallback(termCode, divisionMap) {
     batchRes.forEach(list => termRows.push(...list));
   }
   return termRows;
+}
+
+// ==============================================================================
+// 2C. UH SYSTEM ONLINE OFFERINGS SCRAPER (uhonline.hawaii.edu)
+// ==============================================================================
+function normalizeUhCampusCode(rawCampus) {
+  const clean = String(rawCampus || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[ʻ'’]/g, "")
+    .trim()
+    .toUpperCase();
+  if (!clean) return "";
+
+  if (/^KAU\b|KAUAI/.test(clean)) return "KAU";
+  if (/^MAN\b|UHM\b|MANOA/.test(clean)) return "MAN";
+  if (/^HIL\b|UHH\b|HILO/.test(clean)) return "HIL";
+  if (/^WOA\b|UHWO\b|WEST\s*OAHU/.test(clean)) return "WOA";
+  if (/^HAW\b|HAWCC\b|HAWAII\s*CC|HAWAII\s*COMMUNITY/.test(clean)) return "HAW";
+  if (/^HON\b|HONCC\b|HONOLULU/.test(clean)) return "HON";
+  if (/^KAP\b|KAPCC\b|KAPIOLANI/.test(clean)) return "KAP";
+  if (/^LEE\b|LEECC\b|LEEWARD/.test(clean)) return "LEE";
+  if (/^MAU\b|UHMC\b|MAUI/.test(clean)) return "MAU";
+  if (/^WIN\b|WINCC\b|WINDWARD/.test(clean)) return "WIN";
+
+  const token = clean.split(/[\s-]+/)[0];
+  return /^[A-Z]{2,5}$/.test(token) ? token : clean;
+}
+
+function normalizeSystemInstructor(rawInst) {
+  const s = String(rawInst || "").replace(/\s+/g, " ").trim();
+  if (!s || /^(TBA|STAFF|NONE|NA|N\/A)$/i.test(s)) return "TBA";
+  if (s.includes(",")) return s;
+  const parts = s.split(/\s+/);
+  if (parts.length >= 2) {
+    return `${parts[parts.length - 1]}, ${parts.slice(0, -1).join(" ")}`;
+  }
+  return s;
+}
+
+function parseUhOnlineScheduleText(rawSched, rawDaysCol, rawTimeCol, rawDatesCol, termCode) {
+  const daysLines = String(rawDaysCol || "").split(/\n+/).map(s => s.trim()).filter(Boolean);
+  const timeLines = String(rawTimeCol || "").split(/\n+/).map(s => s.trim()).filter(Boolean);
+  const dateLines = String(rawDatesCol || "").split(/\n+/).map(s => s.trim()).filter(Boolean);
+
+  const meetings = [];
+  if (daysLines.length > 0 || timeLines.length > 0) {
+    const count = Math.max(daysLines.length, timeLines.length, 1);
+    for (let i = 0; i < count; i++) {
+      const dRaw = daysLines[i] ?? daysLines[0] ?? "";
+      const tRaw = timeLines[i] ?? timeLines[0] ?? "";
+      const dtRaw = dateLines[i] ?? dateLines[0] ?? "";
+
+      const daysClean = dRaw.toUpperCase().replace(/[^MTWRFSU]/g, "");
+      const tMatch = tRaw.match(/(\d{1,2}:\d{2}|\d{3,4})\s*([ap]m?)?\s*[-–—to]+\s*(\d{1,2}:\d{2}|\d{3,4})\s*([ap]m?)?/i);
+      let beginTime = "";
+      let endTime = "";
+      if (tMatch) {
+        const endMer = (tMatch[4] || "").toUpperCase();
+        const startMer = (tMatch[2] || endMer || "").toUpperCase();
+        beginTime = startMer ? `${tMatch[1]} ${startMer}` : tMatch[1];
+        endTime = endMer ? `${tMatch[3]} ${endMer}` : tMatch[3];
+      }
+
+      const dMatch = dtRaw.match(/(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)\s*[-–—to]+\s*(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)/i);
+      const startDate = dMatch ? parseShortMmDdToIso(dMatch[1], termCode) : "";
+      const endDate = dMatch ? parseShortMmDdToIso(dMatch[2], termCode) : "";
+
+      meetings.push({
+        days: daysClean || (/TBA/i.test(dRaw) ? "TBA" : ""),
+        beginTime,
+        endTime,
+        startDate,
+        endDate
+      });
+    }
+    return meetings;
+  }
+
+  // Fallback when days/times/dates are combined in a single Schedule cell
+  const lines = String(rawSched || "").split(/\n+/).map(s => s.trim()).filter(Boolean);
+  for (const line of lines.length > 0 ? lines : [""]) {
+    let working = line;
+    let startDate = "";
+    let endDate = "";
+
+    const dMatch = working.match(/(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)\s*[-–—to]+\s*(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)/i);
+    if (dMatch) {
+      startDate = parseShortMmDdToIso(dMatch[1], termCode);
+      endDate = parseShortMmDdToIso(dMatch[2], termCode);
+      working = working.replace(dMatch[0], " ").trim();
+    }
+
+    let beginTime = "";
+    let endTime = "";
+    const tMatch = working.match(/(\d{1,2}:\d{2}|\d{3,4})\s*([ap]m?)?\s*[-–—to]+\s*(\d{1,2}:\d{2}|\d{3,4})\s*([ap]m?)?/i);
+    if (tMatch) {
+      const endMer = (tMatch[4] || "").toUpperCase();
+      const startMer = (tMatch[2] || endMer || "").toUpperCase();
+      beginTime = startMer ? `${tMatch[1]} ${startMer}` : tMatch[1];
+      endTime = endMer ? `${tMatch[3]} ${endMer}` : tMatch[3];
+      working = working.replace(tMatch[0], " ").trim();
+    }
+
+    const dayTokenMatch = working.match(/\b([MTWRFSU]{1,7})\b/i);
+    const daysClean = dayTokenMatch ? dayTokenMatch[1].toUpperCase() : "";
+
+    meetings.push({
+      days: daysClean || (/TBA/i.test(working) ? "TBA" : ""),
+      beginTime,
+      endTime,
+      startDate,
+      endDate
+    });
+  }
+
+  return meetings;
+}
+
+function parseUhOnlineHtml(html, termCode) {
+  const semLabel = bannerTermToLabel(termCode);
+  const rawRecords = [];
+
+  const trRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  let trMatch;
+  let colMap = null;
+
+  while ((trMatch = trRegex.exec(html)) !== null) {
+    const trHtml = trMatch[1];
+
+    if (/<th\b/i.test(trHtml)) {
+      const thMatches = [...trHtml.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/gi)];
+      if (thMatches.length >= 4) {
+        const headers = thMatches.map(m => stripHtmlTags(m[1]).replace(/\s+/g, " ").trim().toLowerCase());
+        colMap = {
+          campus: headers.findIndex(h => h.includes("campus") || h.includes("inst")),
+          crn: headers.findIndex(h => h === "crn" || h.includes("crn")),
+          course: headers.findIndex(h => h === "course" || h.includes("course") || h.includes("subj")),
+          section: headers.findIndex(h => h.startsWith("sec")),
+          credits: headers.findIndex(h => h.startsWith("cred") || h === "cr"),
+          instructor: headers.findIndex(h => h.includes("instruct") || h.includes("faculty")),
+          days: headers.findIndex(h => h === "days" || h === "day"),
+          time: headers.findIndex(h => h === "time" || h === "times"),
+          dates: headers.findIndex(h => h === "dates" || h === "date"),
+          schedule: headers.findIndex(h => h.includes("sched") || h.includes("meet")),
+          enrolled: headers.findIndex(h => h.includes("enr")),
+          openSeats: headers.findIndex(h => h.includes("avail") || h.includes("open") || h.includes("seat")),
+          maxCap: headers.findIndex(h => h.includes("cap") || h.includes("max")),
+          attributes: headers.findIndex(h => h.includes("attr") || h.includes("focus") || h.includes("gen"))
+        };
+      }
+      continue;
+    }
+
+    const tdMatches = [...trHtml.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)];
+    if (tdMatches.length < 4) continue;
+
+    const rawCells = tdMatches.map(m => stripHtmlTags(m[1]));
+    const flatCells = rawCells.map(c => c.replace(/\n+/g, " ").trim());
+
+    // 1. Identify Campus and immediately skip KAU
+    let rawCampus = colMap && colMap.campus >= 0 ? flatCells[colMap.campus] : "";
+    if (!rawCampus) {
+      rawCampus = flatCells.find(c => /^(MAN|HIL|WOA|HAW|HON|KAP|KAU|LEE|MAU|WIN)$/i.test(c)) || "";
+    }
+    const campus = normalizeUhCampusCode(rawCampus);
+    if (!campus || campus === "KAU") continue;
+
+    // 2. Identify CRN
+    let crn = colMap && colMap.crn >= 0 ? (flatCells[colMap.crn].match(/\b\d{5}\b/)?.[0] || "") : "";
+    if (!crn) {
+      const crnCell = flatCells.find(c => /^\d{5}$/.test(c));
+      crn = crnCell || "";
+    }
+    if (!crn) continue;
+
+    // 3. Identify Course & Section
+    let rawCourseCell = colMap && colMap.course >= 0 ? flatCells[colMap.course] : "";
+    if (!rawCourseCell) {
+      rawCourseCell = flatCells.find(c => /^[A-Z]{2,6}\s+\d{1,4}[A-Z0-9]*/i.test(c)) || "";
+    }
+    const crsMatch = rawCourseCell
+      .toUpperCase()
+      .replace(/\s+/g, " ")
+      .match(/^([A-Z]{2,6})\s*(\d{1,4}[A-Z0-9]*)(?:\s*[-–(]\s*([A-Z0-9]{1,4})\)?)?/);
+    if (!crsMatch) continue;
+
+    const subj = crsMatch[1];
+    const courseNum = crsMatch[2];
+    const baseCourse = `${subj} ${courseNum}`;
+    const secFromCol = colMap && colMap.section >= 0 ? flatCells[colMap.section].trim() : "";
+    const section = secFromCol || crsMatch[3] || "";
+
+    // 4. Credits, Instructor, Attributes
+    let credits = 0;
+    if (colMap && colMap.credits >= 0) {
+      const cNum = parseFloat(flatCells[colMap.credits]);
+      if (!Number.isNaN(cNum)) credits = cNum;
+    }
+
+    const rawInst = colMap && colMap.instructor >= 0 ? flatCells[colMap.instructor] : "";
+    const instructor = normalizeSystemInstructor(rawInst);
+
+    const attrBadges = [];
+    if (colMap && colMap.attributes >= 0 && flatCells[colMap.attributes]) {
+      flatCells[colMap.attributes]
+        .split(/[:;,\s]+/)
+        .map(s => s.trim().toUpperCase())
+        .filter(Boolean)
+        .forEach(code => {
+          if (!attrBadges.includes(code)) attrBadges.push(code);
+        });
+    }
+    for (const altM of trHtml.matchAll(/(?:alt|title)=["']([^"']+)["']/gi)) {
+      const b = altM[1].trim().toUpperCase();
+      if (/^[A-Z0-9]{2,6}$/.test(b) && !attrBadges.includes(b)) {
+        attrBadges.push(b);
+      }
+    }
+
+    // 5. Enrollment / Open Seats / Percent Full
+    let enrollment = "";
+    let openSeats = "";
+    let maxCap = "";
+    if (colMap && colMap.enrolled >= 0 && /^-?\d+$/.test(flatCells[colMap.enrolled])) {
+      enrollment = Number(flatCells[colMap.enrolled]);
+    }
+    if (colMap && colMap.openSeats >= 0) {
+      const seatStr = flatCells[colMap.openSeats];
+      const slashM = seatStr.match(/^(-?\d+)\s*\/\s*(\d+)$/);
+      if (slashM) {
+        openSeats = Number(slashM[1]);
+        maxCap = Number(slashM[2]);
+        if (enrollment === "") enrollment = Math.max(0, maxCap - openSeats);
+      } else if (/^-?\d+$/.test(seatStr)) {
+        openSeats = Number(seatStr);
+      }
+    }
+    if (colMap && colMap.maxCap >= 0 && /^-?\d+$/.test(flatCells[colMap.maxCap])) {
+      maxCap = Number(flatCells[colMap.maxCap]);
+    }
+
+    let percentFull = "";
+    if (enrollment !== "" && maxCap !== "" && Number(maxCap) > 0) {
+      percentFull = Math.round((Number(enrollment) / Number(maxCap)) * 100);
+    } else if (enrollment !== "" && openSeats !== "" && Number(enrollment) + Number(openSeats) > 0) {
+      percentFull = Math.round((Number(enrollment) / (Number(enrollment) + Number(openSeats))) * 100);
+    }
+
+    // 6. Meeting Times & Dates
+    const rawDaysCol = colMap && colMap.days >= 0 ? rawCells[colMap.days] : "";
+    const rawTimeCol = colMap && colMap.time >= 0 ? rawCells[colMap.time] : "";
+    const rawDatesCol = colMap && colMap.dates >= 0 ? rawCells[colMap.dates] : "";
+    let rawSchedCol = colMap && colMap.schedule >= 0 ? rawCells[colMap.schedule] : "";
+    if (!rawDaysCol && !rawTimeCol && !rawSchedCol) {
+      rawSchedCol = rawCells.find(c => /\d{1,2}:\d{2}\s*[ap]m|\bTBA\b/i.test(c)) || "";
+    }
+
+    const meetings = parseUhOnlineScheduleText(rawSchedCol, rawDaysCol, rawTimeCol, rawDatesCol, termCode);
+
+    for (const mtg of meetings) {
+      rawRecords.push({
+        termCode,
+        Semester: semLabel,
+        Campus: campus,
+        Subject: subj,
+        Course_Num: courseNum,
+        Base_Course: baseCourse,
+        Section: section,
+        CRN: crn,
+        Enrollment: enrollment,
+        Open_Seats: openSeats,
+        Percent_Full: percentFull,
+        Credits: credits,
+        Days: mtg.days,
+        Begin_Time: mtg.beginTime,
+        End_Time: mtg.endTime,
+        Section_Start_Date: mtg.startDate,
+        Section_End_Date: mtg.endDate,
+        Instructor: instructor,
+        Attributes: attrBadges.join(":")
+      });
+    }
+  }
+
+  return rawRecords;
+}
+
+function processSystemOnlineRows(rawRows) {
+  if (!Array.isArray(rawRows) || rawRows.length === 0) return [];
+
+  const validStarts = rawRows.map(r => r.Section_Start_Date).filter(Boolean).sort();
+  const validEnds = rawRows.map(r => r.Section_End_Date).filter(Boolean).sort();
+  const termMinDate = validStarts[0] || "";
+  const termMaxDate = validEnds[validEnds.length - 1] || "";
+
+  const beginParsed = parseTimesColumn(rawRows.map(r => cleanTimeStr(r.Begin_Time)));
+  const endParsed = parseTimesColumn(rawRows.map(r => cleanTimeStr(r.End_Time)));
+
+  const sectionsPerCampusCourse = new Map();
+  for (const r of rawRows) {
+    const key = `${r.Campus}||${r.Base_Course}`;
+    if (!sectionsPerCampusCourse.has(key)) sectionsPerCampusCourse.set(key, new Set());
+    if (r.Section) sectionsPerCampusCourse.get(key).add(r.Section);
+  }
+
+  const seenMeetingKeys = new Set();
+  const processed = [];
+
+  for (let i = 0; i < rawRows.length; i++) {
+    const r = rawRows[i];
+    const bTime = beginParsed[i];
+    const eTime = endParsed[i];
+
+    const hasValidTimes =
+      bTime !== null &&
+      eTime !== null &&
+      eTime.totalMinutes > bTime.totalMinutes &&
+      !/TBA|ONLINE|ARR|ASYNC/i.test(r.Begin_Time) &&
+      r.Days.trim() !== "" &&
+      !/^(TBA|ASYNC|NONE|NA)$/i.test(r.Days.trim());
+
+    const courseCategory = hasValidTimes ? "UH Sync" : "UH Async";
+    const startDate = r.Section_Start_Date || termMinDate;
+    const endDate = r.Section_End_Date || termMaxDate;
+    const ptrm = normalizePartOfTermCode("", startDate, endDate);
+
+    const hasMultiSec = (sectionsPerCampusCourse.get(`${r.Campus}||${r.Base_Course}`)?.size || 0) > 1;
+    const courseDisplay = hasMultiSec && r.Section ? `${r.Base_Course} (${r.Section})` : r.Base_Course;
+
+    const daysOut = courseCategory === "UH Async" && (!r.Days || r.Days === "TBA") ? "" : r.Days;
+    const startMinOut = hasValidTimes ? bTime.totalMinutes : null;
+    const endMinOut = hasValidTimes ? eTime.totalMinutes : null;
+    const startStrOut = hasValidTimes ? bTime.timeStr : "";
+    const endStrOut = hasValidTimes ? eTime.timeStr : "";
+
+    const dedupeKey = [
+      r.Semester,
+      r.Campus,
+      r.CRN,
+      courseCategory,
+      daysOut,
+      startMinOut ?? "NA",
+      endMinOut ?? "NA"
+    ].join("||");
+    if (seenMeetingKeys.has(dedupeKey)) continue;
+    seenMeetingKeys.add(dedupeKey);
+
+    processed.push({
+      Semester: r.Semester,
+      Course_Category: courseCategory,
+      Division: "",
+      Building: r.Campus,
+      Room: r.Subject,
+      Course: courseDisplay,
+      Base_Course_List: r.Base_Course,
+      Course_Alpha: r.Subject,
+      Section: r.Section,
+      CRN: r.CRN,
+      Enrollment: r.Enrollment,
+      Open_Seats: r.Open_Seats,
+      Percent_Full: r.Percent_Full,
+      Credits: r.Credits,
+      Days: daysOut,
+      Start_Minutes: startMinOut,
+      End_Minutes: endMinOut,
+      Start_Time_Str: startStrOut,
+      End_Time_Str: endStrOut,
+      Instructor: r.Instructor,
+      Attributes: r.Attributes,
+      CrossList_Key: `SYS_${r.termCode}_${r.Campus}_${r.CRN}`,
+      Part_Of_Term_Code: ptrm,
+      Section_Start_Date: startDate,
+      Section_End_Date: endDate
+    });
+  }
+
+  processed.sort((a, b) => {
+    return (
+      a.Semester.localeCompare(b.Semester) ||
+      a.Course_Category.localeCompare(b.Course_Category) ||
+      a.Building.localeCompare(b.Building) ||
+      a.Room.localeCompare(b.Room) ||
+      (a.Start_Minutes ?? 99999) - (b.Start_Minutes ?? 99999) ||
+      a.Course.localeCompare(b.Course)
+    );
+  });
+
+  return processed;
+}
+
+async function fetchUhOnlineTermRows(termCode) {
+  const url = `${UH_ONLINE_BASE_URL}/${encodeURIComponent(termCode)}/ALL/ALL`;
+  const res = await httpsGetWithRetry(
+    url,
+    { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+    2,
+    25000
+  );
+  if (!res.ok) {
+    throw new Error(`UH Online HTTP ${res.status} for term ${termCode}`);
+  }
+  const rawRows = parseUhOnlineHtml(res.text, termCode);
+  return processSystemOnlineRows(rawRows);
 }
 
 // ==============================================================================
@@ -720,11 +1147,6 @@ async function fetchSubjectRawRows(termCode, subjectCode, divisionMap) {
     const division = divisionMap.get(normCourseCode(baseCourse, false)) ?? "";
 
     const cnt = (countsByCrn.get(crn) || [])[0] || {};
-    if (Number(cnt.seatsAvail ?? cnt.openSeats ?? 1) <= 0 && !globalThis._loggedSampleCnt) {
-      globalThis._loggedSampleCnt = true;
-      console.log("SAMPLE FULL SECTION COUNTS JSON:", JSON.stringify(cnt));
-      console.log("SAMPLE FULL BASE SECTION JSON:", JSON.stringify(sec));
-    }
     const currEnroll = Number(cnt.enrl ?? cnt.enrolled ?? 0);
     const openSeats = Number(cnt.seatsAvail ?? cnt.openSeats ?? 0);
     const maxCap = Number(cnt.maxEnrl ?? cnt.maxEnrollment ?? (currEnroll + openSeats));
@@ -878,7 +1300,6 @@ function reconstructCrossListsAndKeys(rows, baselineMap) {
   const cParent = Array.from({ length: m }, (_, i) => i);
   const cFind = i => (cParent[i] === i ? i : (cParent[i] = cFind(cParent[i])));
   const cUnion = (a, b) => {
-    // Never treat two sections with different start/end dates as the same cross-listed section
     if (!sameDateSpan(uniqueCrnRows[a], uniqueCrnRows[b])) return;
     const ra = cFind(a);
     const rb = cFind(b);
@@ -893,7 +1314,6 @@ function reconstructCrossListsAndKeys(rows, baselineMap) {
     courseToIndices.get(sec.Base_Course).push(idx);
   });
 
-  // 1. Honor explicit cross-list CRN pairings recorded in Baseline_Courses (if date spans match)
   const canonSem = canonicalSemesterKey(rows[0].Semester);
   const baseCrnGroups = baselineMap?.crossListGroupsByTerm?.get(canonSem) || [];
   for (const crnGroup of baseCrnGroups) {
@@ -903,7 +1323,6 @@ function reconstructCrossListsAndKeys(rows, baselineMap) {
     }
   }
 
-  // 2. Parse explicit "Cross-listed with..." narrative notes
   uniqueCrnRows.forEach((sec, idx) => {
     const narr = sec.Section_Narr;
     if (!/cross[\s-]?list/i.test(narr)) return;
@@ -938,7 +1357,6 @@ function reconstructCrossListsAndKeys(rows, baselineMap) {
     }
   });
 
-  // 3. Shared seat-pool heuristic (requires matching date span)
   const poolBuckets = new Map();
   uniqueCrnRows.forEach((sec, idx) => {
     if (sec.Max_Cap > 0 && sec.Curr_Enroll + sec.Open_Seats < sec.Max_Cap) {
@@ -1007,7 +1425,6 @@ function reconstructCrossListsAndKeys(rows, baselineMap) {
     }
   }
 
-  // 4. Meeting-level Union-Find (strictly requires identical Section_Start_Date & Section_End_Date)
   const parent = Array.from({ length: n }, (_, i) => i);
   const findRoot = i => {
     const path = [];
@@ -1077,7 +1494,6 @@ function reconstructCrossListsAndKeys(rows, baselineMap) {
     }
   });
 
-  // Simultaneous physical classroom cross-lists (must match exact date range too)
   const simulGroups = new Map();
   rows.forEach((r, idx) => {
     const bldg = String(r.bldg_raw || "").toUpperCase();
@@ -1138,7 +1554,6 @@ function mergeBaselineSecondaryInstructors(liveInstructorStr, baselineMatches) {
       .map(s => s.trim())
       .filter(s => s && s !== "TBA" && s !== "NA");
 
-    // Merge secondary/tertiary instructors (indices 1+) when CRNs match
     for (const secInst of baseParts.slice(1)) {
       if (!combined.some(existing => existing.toLowerCase() === secInst.toLowerCase())) {
         combined.push(secInst);
@@ -1287,7 +1702,6 @@ function processTermCourses(rawRows, baselineMap) {
 
   reconstructCrossListsAndKeys(enriched, baselineMap);
 
-  // Include Section_Start_Date & Section_End_Date so any date-range difference keeps sections separate
   const grouped = new Map();
   for (const r of enriched) {
     const gKey = [
@@ -1388,12 +1802,10 @@ function processTermCourses(rawRows, baselineMap) {
     const ends = items.map(i => i.Section_End_Date).filter(Boolean).sort();
     const crnJoined = uniqueCrns.length > 0 ? uniqueCrns.join(" / ") : "N/A";
 
-    // Match against Baseline_Courses (or Processed_Courses fallback for future terms)
     const canonSem = canonicalSemesterKey(first.Semester);
     const baselineMatches = findBaselineMatchesForSection(baselineMap, canonSem, crnJoined, uniqueCrns, first.Days || "");
     const baselineMatch = baselineMatches[0] || null;
 
-    // Merge secondary/co-instructors from Baseline_Courses when CRNs match
     const instructor = mergeBaselineSecondaryInstructors(liveInstructor, baselineMatches);
 
     const origCategory = baselineMatch ? (baselineMatch.Orig_Category || baselineMatch.Course_Category) : first.Course_Category;
@@ -1454,7 +1866,6 @@ function processTermCourses(rawRows, baselineMap) {
     });
   }
 
-  // Carry over any baseline CRNs for this term that disappeared from live Banner with Is_Deleted = true
   const semCanon = canonicalSemesterKey(rawRows[0].Semester);
   const priorTermRows = baselineMap.byTerm.get(semCanon) || [];
   const seenDeletedKeys = new Set();
@@ -1943,7 +2354,6 @@ async function fetchBaselineCoursesMap(client, sheetId, existingSheets) {
 
   const termsInBaselineTab = new Set(baselineTabRows.map(r => canonicalSemesterKey(r.Semester)));
 
-  // Use Baseline_Courses as primary source; fall back to Processed_Courses for any future term not yet in Baseline_Courses
   const combinedSourceRows = [
     ...baselineTabRows,
     ...processedTabRows.filter(r => !termsInBaselineTab.has(canonicalSemesterKey(r.Semester)))
@@ -1983,7 +2393,7 @@ async function fetchBaselineCoursesMap(client, sheetId, existingSheets) {
   return { byExact, bySingleCrnDay, bySingleCrn, byTerm, crossListGroupsByTerm };
 }
 
-async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newDataRows, replacedCanonicalTerms, isCoursesTab) {
+async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newDataRows, replacedCanonicalTerms, rowMode) {
   const encodedTab = encodeURIComponent(tabTitle);
   let existingRows = [];
   try {
@@ -1998,6 +2408,7 @@ async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newData
 
   const preservedRows = [];
   let maxHistoricalCourseId = 0;
+  const hasCourseIdCol = rowMode === "courses" || rowMode === "system_online";
 
   if (existingRows.length > 1) {
     const existingHeaders = existingRows[0];
@@ -2010,7 +2421,7 @@ async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newData
       const rowTermKey = canonicalSemesterKey(row[semColIdx]);
       if (!replacedCanonicalTerms.has(rowTermKey)) {
         const padded = headers.map((_, idx) => (row[idx] !== undefined ? row[idx] : ""));
-        if (isCoursesTab && idColIdx >= 0) {
+        if (hasCourseIdCol && idColIdx >= 0) {
           const idVal = Number(padded[idColIdx]);
           if (Number.isFinite(idVal) && idVal > maxHistoricalCourseId) {
             maxHistoricalCourseId = idVal;
@@ -2021,49 +2432,82 @@ async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newData
     }
   }
 
-  const formattedNewRows = isCoursesTab
-    ? newDataRows.map((obj, idx) => {
-        const courseId = maxHistoricalCourseId + idx + 1;
-        return [
-          courseId,
-          obj.Semester,
-          obj.Course_Category,
-          obj.Division,
-          obj.Building,
-          obj.Room,
-          obj.Course,
-          obj.Base_Course_List,
-          obj.Course_Alpha,
-          obj.Section,
-          obj.CRN,
-          obj.Enrollment,
-          obj.Open_Seats,
-          obj.Percent_Full,
-          obj.Credits,
-          obj.Days,
-          obj.Start_Minutes ?? "",
-          obj.End_Minutes ?? "",
-          obj.Start_Time_Str,
-          obj.End_Time_Str,
-          obj.Instructor,
-          obj.Attributes,
-          obj.CrossList_Key,
-          obj.Part_Of_Term_Code,
-          obj.Section_Start_Date,
-          obj.Section_End_Date,
-          obj.Orig_Category,
-          obj.Orig_Building,
-          obj.Orig_Room,
-          obj.Orig_Start_Min ?? "",
-          obj.Orig_End_Min ?? "",
-          obj.Orig_Days,
-          obj.Orig_Instructor,
-          obj.Is_Moved,
-          obj.Is_Deleted,
-          obj.Waitlist ?? 0
-        ];
-      })
-    : newDataRows;
+  let formattedNewRows = newDataRows;
+  if (rowMode === "courses") {
+    formattedNewRows = newDataRows.map((obj, idx) => {
+      const courseId = maxHistoricalCourseId + idx + 1;
+      return [
+        courseId,
+        obj.Semester,
+        obj.Course_Category,
+        obj.Division,
+        obj.Building,
+        obj.Room,
+        obj.Course,
+        obj.Base_Course_List,
+        obj.Course_Alpha,
+        obj.Section,
+        obj.CRN,
+        obj.Enrollment,
+        obj.Open_Seats,
+        obj.Percent_Full,
+        obj.Credits,
+        obj.Days,
+        obj.Start_Minutes ?? "",
+        obj.End_Minutes ?? "",
+        obj.Start_Time_Str,
+        obj.End_Time_Str,
+        obj.Instructor,
+        obj.Attributes,
+        obj.CrossList_Key,
+        obj.Part_Of_Term_Code,
+        obj.Section_Start_Date,
+        obj.Section_End_Date,
+        obj.Orig_Category,
+        obj.Orig_Building,
+        obj.Orig_Room,
+        obj.Orig_Start_Min ?? "",
+        obj.Orig_End_Min ?? "",
+        obj.Orig_Days,
+        obj.Orig_Instructor,
+        obj.Is_Moved,
+        obj.Is_Deleted,
+        obj.Waitlist ?? 0
+      ];
+    });
+  } else if (rowMode === "system_online") {
+    formattedNewRows = newDataRows.map((obj, idx) => {
+      const courseId = maxHistoricalCourseId + idx + 1;
+      return [
+        courseId,
+        obj.Semester,
+        obj.Course_Category,
+        obj.Division,
+        obj.Building,
+        obj.Room,
+        obj.Course,
+        obj.Base_Course_List,
+        obj.Course_Alpha,
+        obj.Section,
+        obj.CRN,
+        obj.Enrollment ?? "",
+        obj.Open_Seats ?? "",
+        obj.Percent_Full ?? "",
+        obj.Credits ?? 0,
+        obj.Days,
+        obj.Start_Minutes ?? "",
+        obj.End_Minutes ?? "",
+        obj.Start_Time_Str,
+        obj.End_Time_Str,
+        obj.Instructor,
+        obj.Attributes,
+        obj.CrossList_Key,
+        obj.Part_Of_Term_Code,
+        obj.Section_Start_Date,
+        obj.Section_End_Date
+      ];
+    });
+  }
 
   const combinedValues = [headers, ...preservedRows, ...formattedNewRows];
   console.log(
@@ -2087,8 +2531,12 @@ async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newData
 
   if (typeof gid === "number" && combinedValues.length > 1) {
     const totalRows = combinedValues.length;
-    const textCols = isCoursesTab ? [9, 10, 23] : [2, 4];
-    const numCols = isCoursesTab ? [0, 11, 12, 13, 14, 16, 17, 29, 30, 35] : [9];
+    const textCols = hasCourseIdCol ? [9, 10, 23] : [2, 4];
+    const numCols = rowMode === "courses"
+      ? [0, 11, 12, 13, 14, 16, 17, 29, 30, 35]
+      : rowMode === "system_online"
+        ? [0, 11, 12, 13, 14, 16, 17]
+        : [9];
 
     const formatRequests = [
       ...textCols.map(colIdx => ({
@@ -2133,7 +2581,7 @@ async function writeAllToGoogleSheet(client, sheetId, existingSheets, processedC
     COURSES_HEADERS,
     processedCourses,
     replacedCanonicalTerms,
-    true
+    "courses"
   );
 
   if (processedPrereqs.length > 0) {
@@ -2145,9 +2593,30 @@ async function writeAllToGoogleSheet(client, sheetId, existingSheets, processedC
       PREREQS_HEADERS,
       processedPrereqs,
       replacedCanonicalTerms,
-      false
+      "prereqs"
     );
   }
+}
+
+async function writeSystemOnlineToGoogleSheet(client, sheetId, existingSheets, systemOnlineCourses, uhOnlineTermCodes) {
+  if (!Array.isArray(systemOnlineCourses) || systemOnlineCourses.length === 0) {
+    console.warn("0 UH System Online offerings parsed; skipping System_Online_Offerings write.");
+    return;
+  }
+
+  const sysOnlineGid = await ensureTabExists(client, sheetId, existingSheets, SYSTEM_ONLINE_TAB, SYSTEM_ONLINE_HEADERS);
+  const replacedCanonicalTerms = new Set(uhOnlineTermCodes.map(canonicalSemesterKey));
+
+  await mergeAndWriteTab(
+    client,
+    sheetId,
+    SYSTEM_ONLINE_TAB,
+    sysOnlineGid,
+    SYSTEM_ONLINE_HEADERS,
+    systemOnlineCourses,
+    replacedCanonicalTerms,
+    "system_online"
+  );
 }
 
 // ==============================================================================
@@ -2238,6 +2707,49 @@ async function main() {
   }
 
   await writeAllToGoogleSheet(client, sheetId, existingSheets, allProcessedCourses, allProcessedPrereqs, gatheredTermCodes);
+
+  // Scrape UH System Online offerings (current + next upcoming term, excluding KAU)
+  const uhOnlineCandidates = process.env.TARGET_TERMS && process.env.TARGET_TERMS.trim()
+    ? candidateTerms
+    : (gatheredTermCodes.length > 0 ? gatheredTermCodes : candidateTerms);
+  const maxUhOnlineTerms = process.env.TARGET_TERMS && process.env.TARGET_TERMS.trim()
+    ? uhOnlineCandidates.length
+    : 2;
+
+  const allSystemOnlineCourses = [];
+  const gatheredUhOnlineTerms = [];
+
+  for (const termCode of uhOnlineCandidates) {
+    if (gatheredUhOnlineTerms.length >= maxUhOnlineTerms) break;
+    try {
+      const sysRows = await fetchUhOnlineTermRows(termCode);
+      if (sysRows.length === 0) {
+        console.log(`UH Online term ${termCode} returned 0 non-KAU sections, skipping.`);
+        continue;
+      }
+      const syncCount = sysRows.filter(r => r.Course_Category === "UH Sync").length;
+      const asyncCount = sysRows.filter(r => r.Course_Category === "UH Async").length;
+      console.log(
+        `UH Online ${termCode} (${bannerTermToLabel(termCode)}): ` +
+        `${sysRows.length} offerings (${syncCount} UH Sync, ${asyncCount} UH Async).`
+      );
+      gatheredUhOnlineTerms.push(termCode);
+      allSystemOnlineCourses.push(...sysRows);
+    } catch (err) {
+      console.warn(`UH Online scrape skipped for ${termCode}: ${formatFetchError(err)}`);
+    }
+  }
+
+  if (allSystemOnlineCourses.length > 0) {
+    await writeSystemOnlineToGoogleSheet(
+      client,
+      sheetId,
+      existingSheets,
+      allSystemOnlineCourses,
+      gatheredUhOnlineTerms
+    );
+  }
+
   console.log("Sync complete.");
 }
 
