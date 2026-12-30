@@ -240,7 +240,7 @@ async function fetchJson(endpoint, params) {
     headers.Cookie = SESSION_COOKIE;
   }
 
-  const res = await httpsGetWithRetry(url, headers, 2, 20000);
+  const res = await httpsGetWithRetry(url, headers, 2, 30000);
   if (!res.ok) {
     throw new Error(`${endpoint} (${params.termCode}/${params.subjectCode || "ALL"}) HTTP ${res.status}: ${res.text.slice(0, 200)}`);
   }
@@ -2964,8 +2964,8 @@ async function main() {
       termRawRows.push(...firstRawRows);
 
       const remainingSubjects = subjects.slice(1);
-      for (let i = 0; i < remainingSubjects.length; i += 6) {
-        const batch = remainingSubjects.slice(i, i + 6);
+      for (let i = 0; i < remainingSubjects.length; i += 2) {
+        const batch = remainingSubjects.slice(i, i + 2);
         const batchResults = await Promise.all(
           batch.map(subj =>
             fetchSubjectRawRows(termCode, subj, divisionMap).catch(err => {
@@ -2975,6 +2975,9 @@ async function main() {
           )
         );
         batchResults.forEach(list => termRawRows.push(...list));
+        if (i + 2 < remainingSubjects.length) {
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }
       }
     } catch (primaryErr) {
       const detail = formatFetchError(primaryErr);
@@ -3010,11 +3013,10 @@ async function main() {
   }
 
   if (allProcessedCourses.length === 0 && hadNetworkOutage) {
-    console.warn("UH Banner servers unreachable (maintenance or network block); preserving existing Google Sheet untouched.");
-    return;
+    console.warn("UH Banner servers unreachable (maintenance or network block); preserving KCC tabs untouched and continuing to UH Online.");
+  } else if (allProcessedCourses.length > 0) {
+    await writeAllToGoogleSheet(client, sheetId, existingSheets, allProcessedCourses, allProcessedPrereqs, gatheredTermCodes);
   }
-
-  await writeAllToGoogleSheet(client, sheetId, existingSheets, allProcessedCourses, allProcessedPrereqs, gatheredTermCodes);
 
   // Scrape UH System Online offerings (current + next upcoming term, excluding KAU)
   const uhOnlineCandidates = process.env.TARGET_TERMS && process.env.TARGET_TERMS.trim()
