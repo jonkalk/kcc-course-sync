@@ -45,6 +45,7 @@ jobs:
         env:
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_DRIVE_CACHE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_CACHE_FOLDER_ID }}
           TARGET_TERMS: ${{ github.event.inputs.term_codes }}
         run: node sync.mjs
 
