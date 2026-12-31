@@ -93,11 +93,7 @@ function canonicalSemesterKey(label) {
   return s.toLowerCase();
 }
 
-function getCandidateTermCodes() {
-  if (process.env.TARGET_TERMS && process.env.TARGET_TERMS.trim()) {
-    return process.env.TARGET_TERMS.split(",").map(s => s.trim()).filter(Boolean);
-  }
-
+function getDefaultTermWindow() {
   const now = new Date();
   const y = now.getFullYear();
   const m = now.getMonth() + 1;
@@ -108,8 +104,15 @@ function getCandidateTermCodes() {
   if (m < 8 || (m === 8 && d <= 18)) candidates.push(`${y}40`);
   if (m < 12 || (m === 12 && d <= 18)) candidates.push(`${y + 1}10`);
   candidates.push(`${y + 1}30`, `${y + 1}40`, `${y + 2}10`);
+  return candidates;
+}
+
+function getCandidateTermCodes() {
+  if (process.env.TARGET_TERMS && process.env.TARGET_TERMS.trim()) {
+    return process.env.TARGET_TERMS.split(",").map(s => s.trim()).filter(Boolean);
+  }
   const maxTerms = Number(process.env.MAX_CANDIDATE_TERMS) || 3;
-  return candidates.slice(0, maxTerms);
+  return getDefaultTermWindow().slice(0, maxTerms);
 }
 
 // ==============================================================================
@@ -575,21 +578,33 @@ function normalizeSystemInstructor(rawInst) {
 }
 
 function parseUhOnlineScheduleText(rawSched, rawDaysCol, rawTimeCol, rawDatesCol, termCode) {
+  const normalizeMeridiem = raw => {
+    const u = String(raw || "").trim().toUpperCase();
+    if (u === "A" || u === "AM") return "AM";
+    if (u === "P" || u === "PM") return "PM";
+    return "";
+  };
+
+  const to12HrMinutes = (token, mer) => {
+    const digits = String(token || "").replace(":", "").padStart(4, "0");
+    let hr = Number(digits.slice(0, 2));
+    const min = Number(digits.slice(2, 4));
+    if (mer === "PM" && hr < 12) hr += 12;
+    if (mer === "AM" && hr === 12) hr = 0;
+    return hr * 60 + min;
+  };
+
   const parseCompactTimeRange = rawRange => {
     const tMatch = String(rawRange || "").match(/(\d{1,2}:\d{2}|\d{3,4})\s*([ap]m?)?\s*[-–—to]+\s*(\d{1,2}:\d{2}|\d{3,4})\s*([ap]m?)?/i);
     if (!tMatch) return { beginTime: "", endTime: "" };
-    const endMer = (tMatch[4] || "").toUpperCase();
-    let startMer = (tMatch[2] || "").toUpperCase();
+    const endMer = normalizeMeridiem(tMatch[4]);
+    let startMer = normalizeMeridiem(tMatch[2]);
     if (!startMer && endMer) {
-      const startDigits = tMatch[1].replace(":", "").padStart(4, "0");
-      const endDigits = tMatch[3].replace(":", "").padStart(4, "0");
-      const startHr = Number(startDigits.slice(0, 2));
-      const endHr = Number(endDigits.slice(0, 2));
-      if (endMer.startsWith("P") && endHr === 12 && startHr >= 7 && startHr <= 11) {
-        startMer = "AM";
-      } else {
-        startMer = endMer;
-      }
+      const endMins = to12HrMinutes(tMatch[3], endMer);
+      const sameMerStartMins = to12HrMinutes(tMatch[1], endMer);
+      startMer = sameMerStartMins >= endMins
+        ? (endMer === "PM" ? "AM" : "PM")
+        : endMer;
     }
     return {
       beginTime: startMer ? `${tMatch[1]} ${startMer}` : tMatch[1],
@@ -668,7 +683,7 @@ function parseUhOnlineScheduleText(rawSched, rawDaysCol, rawTimeCol, rawDatesCol
   return meetings;
 }
 
-const UH_CAMPUS_CODES_SET = new Set(["MAN", "HIL", "WOA", "HAW", "HON", "KAP", "KAU", "LEE", "MAU", "WIN", "EXT"]);
+const UH_CAMPUS_CODES_SET = new Set(["MAN", "HIL", "WOA", "HAW", "HON", "KAP", "KAU", "LEE", "MAU", "WIN"]);
 const NON_COURSE_ALPHA_SET = new Set([
   "MAN", "HIL", "WOA", "HAW", "HON", "KAP", "KAU", "LEE", "MAU", "WIN", "EXT",
   "UHM", "UHH", "UHWO", "UHMC", "HAWCC", "HONCC", "KAPCC", "KAUCC", "LEECC", "WINCC",
@@ -1311,7 +1326,7 @@ function parseUhOnlineJsonPayload(payload, termCode) {
     }
 
     if (crnMatch && parsedCrs && UH_CAMPUS_CODES_SET.has(detectedCampus)) {
-      if (detectedCampus === "KAU") return;
+      if (detectedCampus === "KAU" || detectedCampus === "EXT") return;
 
       const crn = crnMatch[1];
       const section = extractStringField(node, [
@@ -1581,8 +1596,8 @@ function cleanTimeStr(raw) {
   let s = String(raw).trim().toUpperCase();
   if (!s || ["TBA", "ONLINE", "ARR", "NA", "NAN", "NONE"].includes(s)) return null;
 
-  s = s.replace(/([0-9])([AP])$/, "$1 $2M");
-  s = s.replace(/([0-9])([AP]M)$/, "$1 $2");
+  s = s.replace(/([0-9])\s*([AP])$/, "$1 $2M");
+  s = s.replace(/([0-9])\s*([AP]M)$/, "$1 $2");
   s = s.replace(/\s+/g, " ").trim();
 
   if (/^\d{3}(\s*[AP]M)?$/.test(s)) {
@@ -2889,6 +2904,14 @@ function buildSectionPrereqRows(rawRows) {
 // ==============================================================================
 // 8. GOOGLE SHEETS REFERENCE LOADERS, BASELINE TAB & ATOMIC MERGE
 // ==============================================================================
+const CORE_CACHE_FILE_NAME = "Schedule_Courses_Cache.json";
+const HISTORY_CACHE_FILE_NAME = "Schedule_History_Cache.json";
+const SYS_ONLINE_CACHE_FILE_NAME = "System_Online_Cache.json";
+const PREREQ_WIRE_COLS = [
+  "Semester", "Course", "CRN", "Relation", "Requirement_Type",
+  "Requirement", "Min_Grade_or_Status", "Logic_Group", "Branch", "Details"
+];
+
 function getSheetsClient() {
   const sheetId = process.env.GOOGLE_SHEET_ID;
   const rawCreds = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
@@ -2897,9 +2920,70 @@ function getSheetsClient() {
   }
   const auth = new GoogleAuth({
     credentials: JSON.parse(rawCreds),
-    scopes: ["https://www.googleapis.com/auth/spreadsheets"]
+    scopes: [
+      "https://www.googleapis.com/auth/spreadsheets",
+      "https://www.googleapis.com/auth/drive"
+    ]
   });
   return auth.getClient().then(client => ({ client, sheetId }));
+}
+
+async function resolveDriveCacheFolderId(client, sheetId) {
+  if (process.env.GOOGLE_DRIVE_CACHE_FOLDER_ID && process.env.GOOGLE_DRIVE_CACHE_FOLDER_ID.trim()) {
+    return process.env.GOOGLE_DRIVE_CACHE_FOLDER_ID.trim();
+  }
+  const res = await client.request({
+    url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(sheetId)}?fields=parents&supportsAllDrives=true`,
+    method: "GET"
+  });
+  const parents = res.data?.parents || [];
+  if (parents.length === 0) {
+    throw new Error("Could not determine parent Drive folder of GOOGLE_SHEET_ID; set GOOGLE_DRIVE_CACHE_FOLDER_ID.");
+  }
+  return parents[0];
+}
+
+async function upsertDriveJsonFile(client, folderId, fileName, payloadObj) {
+  const jsonStr = JSON.stringify(payloadObj);
+  const query = `name = '${fileName.replace(/'/g, "\\'")}' and '${folderId}' in parents and trashed = false`;
+  const searchRes = await client.request({
+    url: `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=files(id,name)&supportsAllDrives=true&includeItemsFromAllDrives=true`,
+    method: "GET"
+  });
+  const existing = (searchRes.data?.files || [])[0];
+
+  if (existing && existing.id) {
+    await client.request({
+      url: `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existing.id)}?uploadType=media&supportsAllDrives=true`,
+      method: "PATCH",
+      headers: { "Content-Type": "application/json; charset=UTF-8" },
+      data: jsonStr
+    });
+    return existing.id;
+  }
+
+  const boundary = `-------kcc_cache_${Date.now()}`;
+  const metadata = JSON.stringify({
+    name: fileName,
+    parents: [folderId],
+    mimeType: "application/json"
+  });
+  const multipartBody =
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${metadata}\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${jsonStr}\r\n` +
+    `--${boundary}--`;
+
+  const createRes = await client.request({
+    url: "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id&supportsAllDrives=true",
+    method: "POST",
+    headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+    data: multipartBody
+  });
+  return createRes.data?.id || "";
 }
 
 async function ensureTabExists(client, sheetId, existingSheets, tabTitle, initialHeaders = null) {
@@ -3043,12 +3127,23 @@ async function fetchBaselineCoursesMap(client, sheetId, existingSheets) {
     }
   }
 
+  const baselineTableRows = baselineTabRows.map(obj =>
+    COURSES_HEADERS.map(h => (obj[h] !== undefined ? obj[h] : ""))
+  );
+
   console.log(
     `Loaded ${baselineTabRows.length} baseline rows from ${BASELINE_TAB}` +
     (termsInBaselineTab.size > 0 ? ` (${[...termsInBaselineTab].join(", ")})` : "") + "."
   );
 
-  return { byExact, bySingleCrnDay, bySingleCrn, byTerm, crossListGroupsByTerm };
+  return {
+    byExact,
+    bySingleCrnDay,
+    bySingleCrn,
+    byTerm,
+    crossListGroupsByTerm,
+    baselineTable: { headers: COURSES_HEADERS, rows: baselineTableRows }
+  };
 }
 
 async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newDataRows, replacedCanonicalTerms, rowMode) {
@@ -3068,6 +3163,8 @@ async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newData
   let maxHistoricalCourseId = 0;
   const hasCourseIdCol = rowMode === "courses" || rowMode === "system_online";
 
+  const minActiveSysOnlineTerm = rowMode === "system_online" ? (getDefaultTermWindow()[0] || "") : "";
+
   if (existingRows.length > 1) {
     const existingHeaders = existingRows[0];
     const semColIdx = Math.max(0, existingHeaders.findIndex(h => String(h || "").trim().toLowerCase() === "semester"));
@@ -3077,6 +3174,9 @@ async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newData
       const row = existingRows[r];
       if (!row || row.length === 0) continue;
       const rowTermKey = canonicalSemesterKey(row[semColIdx]);
+      if (rowMode === "system_online" && /^\d{6}$/.test(rowTermKey) && minActiveSysOnlineTerm && rowTermKey < minActiveSysOnlineTerm) {
+        continue;
+      }
       if (!replacedCanonicalTerms.has(rowTermKey)) {
         const padded = headers.map((_, idx) => (row[idx] !== undefined ? row[idx] : ""));
         if (hasCourseIdCol && idColIdx >= 0) {
@@ -3223,6 +3323,8 @@ async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newData
       data: { requests: formatRequests }
     });
   }
+
+  return combinedValues;
 }
 
 async function writeAllToGoogleSheet(client, sheetId, existingSheets, processedCourses, processedPrereqs, gatheredTermCodes, gatheredPrereqTermCodes = gatheredTermCodes) {
@@ -3236,7 +3338,7 @@ async function writeAllToGoogleSheet(client, sheetId, existingSheets, processedC
   const replacedCanonicalTerms = new Set(gatheredTermCodes.map(canonicalSemesterKey));
   const replacedPrereqTerms = new Set(gatheredPrereqTermCodes.map(canonicalSemesterKey));
 
-  await mergeAndWriteTab(
+  const combinedCourses = await mergeAndWriteTab(
     client,
     sheetId,
     COURSES_TAB,
@@ -3247,8 +3349,9 @@ async function writeAllToGoogleSheet(client, sheetId, existingSheets, processedC
     "courses"
   );
 
+  let combinedPrereqs = [PREREQS_HEADERS];
   if (processedPrereqs.length > 0 && replacedPrereqTerms.size > 0) {
-    await mergeAndWriteTab(
+    combinedPrereqs = await mergeAndWriteTab(
       client,
       sheetId,
       PREREQS_TAB,
@@ -3259,18 +3362,20 @@ async function writeAllToGoogleSheet(client, sheetId, existingSheets, processedC
       "prereqs"
     );
   }
+
+  return { combinedCourses, combinedPrereqs };
 }
 
 async function writeSystemOnlineToGoogleSheet(client, sheetId, existingSheets, systemOnlineCourses, uhOnlineTermCodes) {
   if (!Array.isArray(systemOnlineCourses) || systemOnlineCourses.length === 0) {
     console.warn("0 UH System Online offerings parsed; skipping System_Online_Offerings write.");
-    return;
+    return null;
   }
 
   const sysOnlineGid = await ensureTabExists(client, sheetId, existingSheets, SYSTEM_ONLINE_TAB, SYSTEM_ONLINE_HEADERS);
   const replacedCanonicalTerms = new Set(uhOnlineTermCodes.map(canonicalSemesterKey));
 
-  await mergeAndWriteTab(
+  return await mergeAndWriteTab(
     client,
     sheetId,
     SYSTEM_ONLINE_TAB,
@@ -3374,10 +3479,19 @@ async function main() {
     allProcessedPrereqs.push(...processedPrereqs);
   }
 
+  let sheetWriteResult = null;
   if (allProcessedCourses.length === 0 && hadNetworkOutage) {
     console.warn("UH Banner servers unreachable (maintenance or network block); preserving KCC tabs untouched and continuing to UH Online.");
   } else if (allProcessedCourses.length > 0) {
-    await writeAllToGoogleSheet(client, sheetId, existingSheets, allProcessedCourses, allProcessedPrereqs, gatheredTermCodes, gatheredPrereqTermCodes);
+    sheetWriteResult = await writeAllToGoogleSheet(
+      client,
+      sheetId,
+      existingSheets,
+      allProcessedCourses,
+      allProcessedPrereqs,
+      gatheredTermCodes,
+      gatheredPrereqTermCodes
+    );
   }
 
   // Scrape UH System Online offerings (current + next upcoming term, excluding KAU)
@@ -3412,14 +3526,100 @@ async function main() {
     }
   }
 
+  let combinedSysOnline = null;
   if (allSystemOnlineCourses.length > 0) {
-    await writeSystemOnlineToGoogleSheet(
+    combinedSysOnline = await writeSystemOnlineToGoogleSheet(
       client,
       sheetId,
       existingSheets,
       allSystemOnlineCourses,
       gatheredUhOnlineTerms
     );
+  }
+
+  // Write split JSON caches directly to Drive so Code.gs never triggers slow SpreadsheetApp reads
+  try {
+    const cacheFolderId = await resolveDriveCacheFolderId(client, sheetId);
+    const nowIso = new Date().toISOString();
+    const formattedDate = new Intl.DateTimeFormat("en-US", {
+      timeZone: "Pacific/Honolulu",
+      month: "short",
+      day: "numeric",
+      year: "numeric"
+    }).format(new Date());
+
+    if (sheetWriteResult && sheetWriteResult.combinedCourses.length > 1) {
+      const activeCanonTerms = new Set([
+        ...gatheredTermCodes.map(canonicalSemesterKey),
+        ...getDefaultTermWindow().slice(0, 3)
+      ]);
+
+      const allCourseRows = sheetWriteResult.combinedCourses.slice(1);
+      const activeCourseRows = [];
+      const histCourseRows = [];
+      const semLabelMap = new Map();
+
+      for (const row of allCourseRows) {
+        const semLabel = String(row[1] || "").trim();
+        const canon = canonicalSemesterKey(semLabel);
+        if (semLabel && !semLabelMap.has(canon)) semLabelMap.set(canon, semLabel);
+        if (activeCanonTerms.has(canon)) {
+          activeCourseRows.push(row);
+        } else {
+          histCourseRows.push(row);
+        }
+      }
+
+      const allSemesters = [...semLabelMap.entries()]
+        .sort((a, b) => b[0].localeCompare(a[0]))
+        .map(([, label]) => label);
+
+      const prereqColIndices = PREREQ_WIRE_COLS.map(col =>
+        PREREQS_HEADERS.findIndex(h => h.toLowerCase() === col.toLowerCase())
+      );
+      const activePrereqRows = [];
+      const histPrereqRows = [];
+
+      for (const row of sheetWriteResult.combinedPrereqs.slice(1)) {
+        const wireRow = prereqColIndices.map(idx => (idx >= 0 && row[idx] !== undefined ? row[idx] : ""));
+        const canon = canonicalSemesterKey(row[0]);
+        if (activeCanonTerms.has(canon)) {
+          activePrereqRows.push(wireRow);
+        } else {
+          histPrereqRows.push(wireRow);
+        }
+      }
+
+      await upsertDriveJsonFile(client, cacheFolderId, CORE_CACHE_FILE_NAME, {
+        coursesTable: { headers: COURSES_HEADERS, rows: activeCourseRows },
+        prereqsTable: { headers: PREREQ_WIRE_COLS, rows: activePrereqRows },
+        allSemesters,
+        sheetLastUpdated: formattedDate,
+        generatedAt: nowIso
+      });
+
+      await upsertDriveJsonFile(client, cacheFolderId, HISTORY_CACHE_FILE_NAME, {
+        historicalCoursesTable: { headers: COURSES_HEADERS, rows: histCourseRows },
+        historicalPrereqsTable: { headers: PREREQ_WIRE_COLS, rows: histPrereqRows },
+        baselineTable: baselineMap.baselineTable || { headers: COURSES_HEADERS, rows: [] },
+        generatedAt: nowIso
+      });
+
+      console.log(
+        `Drive JSON caches updated: ${CORE_CACHE_FILE_NAME} (${activeCourseRows.length} rows), ` +
+        `${HISTORY_CACHE_FILE_NAME} (${histCourseRows.length} hist + ${baselineMap.baselineTable?.rows.length || 0} baseline rows).`
+      );
+    }
+
+    if (combinedSysOnline && combinedSysOnline.length > 1) {
+      await upsertDriveJsonFile(client, cacheFolderId, SYS_ONLINE_CACHE_FILE_NAME, {
+        systemOnlineTable: { headers: SYSTEM_ONLINE_HEADERS, rows: combinedSysOnline.slice(1) },
+        generatedAt: nowIso
+      });
+      console.log(`Drive JSON cache updated: ${SYS_ONLINE_CACHE_FILE_NAME} (${combinedSysOnline.length - 1} rows).`);
+    }
+  } catch (cacheErr) {
+    console.warn(`Drive JSON cache upload note (non-fatal): ${formatFetchError(cacheErr)}`);
   }
 
   console.log("Sync complete.");
