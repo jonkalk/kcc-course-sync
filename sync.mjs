@@ -108,7 +108,8 @@ function getCandidateTermCodes() {
   if (m < 8 || (m === 8 && d <= 18)) candidates.push(`${y}40`);
   if (m < 12 || (m === 12 && d <= 18)) candidates.push(`${y + 1}10`);
   candidates.push(`${y + 1}30`, `${y + 1}40`, `${y + 2}10`);
-  return candidates;
+  const maxTerms = Number(process.env.MAX_CANDIDATE_TERMS) || 3;
+  return candidates.slice(0, maxTerms);
 }
 
 // ==============================================================================
@@ -3172,11 +3173,6 @@ async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newData
   );
 
   await client.request({
-    url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodedTab}:clear`,
-    method: "POST"
-  });
-
-  await client.request({
     url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodedTab}!A1?valueInputOption=USER_ENTERED`,
     method: "PUT",
     data: {
@@ -3185,6 +3181,15 @@ async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newData
       values: combinedValues
     }
   });
+
+  if (existingRows.length > combinedValues.length) {
+    const clearStartRow = combinedValues.length + 1;
+    const clearEndRow = existingRows.length;
+    await client.request({
+      url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodedTab}!A${clearStartRow}:ZZ${clearEndRow}:clear`,
+      method: "POST"
+    });
+  }
 
   if (typeof gid === "number" && combinedValues.length > 1) {
     const totalRows = combinedValues.length;
@@ -3220,7 +3225,7 @@ async function mergeAndWriteTab(client, sheetId, tabTitle, gid, headers, newData
   }
 }
 
-async function writeAllToGoogleSheet(client, sheetId, existingSheets, processedCourses, processedPrereqs, gatheredTermCodes) {
+async function writeAllToGoogleSheet(client, sheetId, existingSheets, processedCourses, processedPrereqs, gatheredTermCodes, gatheredPrereqTermCodes = gatheredTermCodes) {
   if (!Array.isArray(processedCourses) || processedCourses.length === 0) {
     throw new Error("Aborting Google Sheet write because 0 processed rows were generated.");
   }
@@ -3229,6 +3234,7 @@ async function writeAllToGoogleSheet(client, sheetId, existingSheets, processedC
   const prereqsGid = await ensureTabExists(client, sheetId, existingSheets, PREREQS_TAB);
 
   const replacedCanonicalTerms = new Set(gatheredTermCodes.map(canonicalSemesterKey));
+  const replacedPrereqTerms = new Set(gatheredPrereqTermCodes.map(canonicalSemesterKey));
 
   await mergeAndWriteTab(
     client,
@@ -3241,7 +3247,7 @@ async function writeAllToGoogleSheet(client, sheetId, existingSheets, processedC
     "courses"
   );
 
-  if (processedPrereqs.length > 0) {
+  if (processedPrereqs.length > 0 && replacedPrereqTerms.size > 0) {
     await mergeAndWriteTab(
       client,
       sheetId,
@@ -3249,7 +3255,7 @@ async function writeAllToGoogleSheet(client, sheetId, existingSheets, processedC
       prereqsGid,
       PREREQS_HEADERS,
       processedPrereqs,
-      replacedCanonicalTerms,
+      replacedPrereqTerms,
       "prereqs"
     );
   }
@@ -3301,6 +3307,7 @@ async function main() {
   const allProcessedCourses = [];
   const allProcessedPrereqs = [];
   const gatheredTermCodes = [];
+  const gatheredPrereqTermCodes = [];
   let hadNetworkOutage = false;
   let skipPort9350 = false;
 
@@ -3362,6 +3369,7 @@ async function main() {
     );
 
     gatheredTermCodes.push(termCode);
+    if (!usedFallback) gatheredPrereqTermCodes.push(termCode);
     allProcessedCourses.push(...processedCourses);
     allProcessedPrereqs.push(...processedPrereqs);
   }
@@ -3369,7 +3377,7 @@ async function main() {
   if (allProcessedCourses.length === 0 && hadNetworkOutage) {
     console.warn("UH Banner servers unreachable (maintenance or network block); preserving KCC tabs untouched and continuing to UH Online.");
   } else if (allProcessedCourses.length > 0) {
-    await writeAllToGoogleSheet(client, sheetId, existingSheets, allProcessedCourses, allProcessedPrereqs, gatheredTermCodes);
+    await writeAllToGoogleSheet(client, sheetId, existingSheets, allProcessedCourses, allProcessedPrereqs, gatheredTermCodes, gatheredPrereqTermCodes);
   }
 
   // Scrape UH System Online offerings (current + next upcoming term, excluding KAU)
