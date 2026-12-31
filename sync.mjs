@@ -157,7 +157,9 @@ function httpsGetWithRetry(targetUrl, headers = {}, retries = 2, timeoutMs = 200
       };
       if (!isHttp) {
         reqOptions.rejectUnauthorized = false;
-        reqOptions.ciphers = "DEFAULT:@SECLEVEL=0";
+        if (String(u.port) === "9350") {
+          reqOptions.ciphers = "DEFAULT:@SECLEVEL=0";
+        }
       }
 
       let req;
@@ -262,7 +264,7 @@ async function fetchJson(endpoint, params) {
     headers.Cookie = SESSION_COOKIE;
   }
 
-  const res = await httpsGetWithRetry(url, headers, 2, 30000);
+  const res = await httpsGetWithRetry(url, headers, 1, 12000);
   if (!res.ok) {
     throw new Error(`${endpoint} (${params.termCode}/${params.subjectCode || "ALL"}) HTTP ${res.status}: ${res.text.slice(0, 200)}`);
   }
@@ -572,6 +574,28 @@ function normalizeSystemInstructor(rawInst) {
 }
 
 function parseUhOnlineScheduleText(rawSched, rawDaysCol, rawTimeCol, rawDatesCol, termCode) {
+  const parseCompactTimeRange = rawRange => {
+    const tMatch = String(rawRange || "").match(/(\d{1,2}:\d{2}|\d{3,4})\s*([ap]m?)?\s*[-–—to]+\s*(\d{1,2}:\d{2}|\d{3,4})\s*([ap]m?)?/i);
+    if (!tMatch) return { beginTime: "", endTime: "" };
+    const endMer = (tMatch[4] || "").toUpperCase();
+    let startMer = (tMatch[2] || "").toUpperCase();
+    if (!startMer && endMer) {
+      const startDigits = tMatch[1].replace(":", "").padStart(4, "0");
+      const endDigits = tMatch[3].replace(":", "").padStart(4, "0");
+      const startHr = Number(startDigits.slice(0, 2));
+      const endHr = Number(endDigits.slice(0, 2));
+      if (endMer.startsWith("P") && endHr === 12 && startHr >= 7 && startHr <= 11) {
+        startMer = "AM";
+      } else {
+        startMer = endMer;
+      }
+    }
+    return {
+      beginTime: startMer ? `${tMatch[1]} ${startMer}` : tMatch[1],
+      endTime: endMer ? `${tMatch[3]} ${endMer}` : tMatch[3]
+    };
+  };
+
   const daysLines = String(rawDaysCol || "").split(/\n+/).map(s => s.trim()).filter(Boolean);
   const timeLines = String(rawTimeCol || "").split(/\n+/).map(s => s.trim()).filter(Boolean);
   const dateLines = String(rawDatesCol || "").split(/\n+/).map(s => s.trim()).filter(Boolean);
@@ -586,15 +610,7 @@ function parseUhOnlineScheduleText(rawSched, rawDaysCol, rawTimeCol, rawDatesCol
 
       const isTbaDays = /^(?:TBA|ASYNC|ONLINE|ARR|NONE|NA|N\/A)$/i.test(dRaw.trim());
       const daysClean = isTbaDays ? "TBA" : dRaw.toUpperCase().replace(/[^MTWRFSU]/g, "");
-      const tMatch = tRaw.match(/(\d{1,2}:\d{2}|\d{3,4})\s*([ap]m?)?\s*[-–—to]+\s*(\d{1,2}:\d{2}|\d{3,4})\s*([ap]m?)?/i);
-      let beginTime = "";
-      let endTime = "";
-      if (tMatch) {
-        const endMer = (tMatch[4] || "").toUpperCase();
-        const startMer = (tMatch[2] || endMer || "").toUpperCase();
-        beginTime = startMer ? `${tMatch[1]} ${startMer}` : tMatch[1];
-        endTime = endMer ? `${tMatch[3]} ${endMer}` : tMatch[3];
-      }
+      const { beginTime, endTime } = parseCompactTimeRange(tRaw);
 
       const dMatch = dtRaw.match(/(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)\s*[-–—to]+\s*(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)/i);
       const startDate = dMatch ? parseShortMmDdToIso(dMatch[1], termCode) : "";
@@ -1368,15 +1384,19 @@ function parseUhOnlineJsonPayload(payload, termCode) {
         const isTbaDays = /^(?:TBA|ASYNC|ONLINE|ARR|NONE|NA|N\/A)$/i.test(mDays.trim());
         const cleanedDays = isTbaDays ? "TBA" : mDays.toUpperCase().replace(/[^MTWRFSU]/g, "");
 
-        const parsedMeetings = (mBegin || mEnd || mDays)
-          ? [{
-              days: cleanedDays,
-              beginTime: mBegin,
-              endTime: mEnd,
-              startDate: directStart,
-              endDate: directEnd
-            }]
-          : parseUhOnlineScheduleText(mSched, mDays, mTimeRange, mDateRange, termCode);
+        let parsedMeetings;
+        if (mBegin || mEnd) {
+          const fallbackRange = parseUhOnlineScheduleText("", "", "", mDateRange, termCode)[0] || {};
+          parsedMeetings = [{
+            days: cleanedDays,
+            beginTime: mBegin,
+            endTime: mEnd,
+            startDate: directStart || fallbackRange.startDate || "",
+            endDate: directEnd || fallbackRange.endDate || ""
+          }];
+        } else {
+          parsedMeetings = parseUhOnlineScheduleText(mSched, mDays, mTimeRange, mDateRange, termCode);
+        }
 
         for (const mtg of parsedMeetings) {
           rawRecords.push({
@@ -1461,15 +1481,33 @@ function resolveSemesterParamsFromUhOnline(semestersPayload, semestersRawText, t
     collectMatchingValues(semestersPayload);
   }
 
-  // Also add common slug forms as fallback
-  const [season, yr] = semLabel.split(" ");
-  if (season && yr) {
-    candidates.add(`${season.toLowerCase()}-${yr}`);
-    candidates.add(`${yr}-${season.toLowerCase()}`);
-    candidates.add(semLabel);
-  }
-
   return [...candidates];
+}
+
+let cachedUhOnlineSemesters = null;
+
+async function getUhOnlineSemestersMeta(apiBase, reqHeaders) {
+  if (cachedUhOnlineSemesters) return cachedUhOnlineSemesters;
+  let rawText = "";
+  let payload = null;
+  const availableCodes = new Set();
+  try {
+    const semRes = await httpsGetWithRetry(`${apiBase}/semesters.php`, reqHeaders, 1, 12000);
+    if (semRes.ok && semRes.text) {
+      rawText = semRes.text.trim();
+      payload = JSON.parse(rawText);
+      const list = unwrapList(payload);
+      for (const item of list) {
+        if (item && typeof item === "object" && item.code) {
+          availableCodes.add(String(item.code).trim());
+        }
+      }
+    }
+  } catch (err) {
+    console.warn(`UH Online semesters.php note: ${formatFetchError(err)}`);
+  }
+  cachedUhOnlineSemesters = { rawText, payload, availableCodes };
+  return cachedUhOnlineSemesters;
 }
 
 async function fetchUhOnlineTermRows(termCode, divisionMap = null) {
@@ -1480,16 +1518,11 @@ async function fetchUhOnlineTermRows(termCode, divisionMap = null) {
     "X-Requested-With": "XMLHttpRequest"
   };
 
-  let semestersRawText = "";
-  let semestersPayload = null;
-  try {
-    const semRes = await httpsGetWithRetry(`${apiBase}/semesters.php`, reqHeaders, 2, 20000);
-    if (semRes.ok && semRes.text) {
-      semestersRawText = semRes.text.trim();
-      semestersPayload = JSON.parse(semestersRawText);
-    }
-  } catch (err) {
-    console.warn(`UH Online semesters.php note: ${formatFetchError(err)}`);
+  const { rawText: semestersRawText, payload: semestersPayload, availableCodes } =
+    await getUhOnlineSemestersMeta(apiBase, reqHeaders);
+
+  if (availableCodes.size > 0 && !availableCodes.has(String(termCode))) {
+    return [];
   }
 
   const semParams = resolveSemesterParamsFromUhOnline(semestersPayload, semestersRawText, termCode);
@@ -1503,7 +1536,7 @@ async function fetchUhOnlineTermRows(termCode, divisionMap = null) {
     for (const ep of endpoints) {
       const url = `${apiBase}/${ep}?semester=${encodeURIComponent(semParam)}`;
       try {
-        const res = await httpsGetWithRetry(url, reqHeaders, 1, 25000);
+        const res = await httpsGetWithRetry(url, reqHeaders, 1, 15000);
         const body = (res.text || "").trim();
         if (!res.ok || !body) {
           diagnosticNotes.push(`${ep}?semester=${semParam} -> HTTP ${res.status}`);
@@ -3269,12 +3302,16 @@ async function main() {
   const allProcessedPrereqs = [];
   const gatheredTermCodes = [];
   let hadNetworkOutage = false;
+  let skipPort9350 = false;
 
   for (const termCode of candidateTerms) {
     let termRawRows = [];
     let usedFallback = false;
 
     try {
+      if (skipPort9350) {
+        throw new Error("Port :9350 skipped after earlier timeout");
+      }
       const subjects = await fetchActiveSubjectsForTerm(termCode);
       const firstRawRows = await fetchSubjectRawRows(termCode, subjects[0], divisionMap);
       termRawRows.push(...firstRawRows);
@@ -3296,6 +3333,7 @@ async function main() {
         }
       }
     } catch (primaryErr) {
+      if (!portalReachable) skipPort9350 = true;
       const detail = formatFetchError(primaryErr);
       console.warn(`Port :9350 failed for ${termCode} (${detail}). Trying standard :443 fallback...`);
       try {
