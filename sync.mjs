@@ -651,9 +651,9 @@ function parseUhOnlineScheduleText(rawSched, rawDaysCol, rawTimeCol, rawDatesCol
   return meetings;
 }
 
-const UH_CAMPUS_CODES_SET = new Set(["MAN", "HIL", "WOA", "HAW", "HON", "KAP", "KAU", "LEE", "MAU", "WIN"]);
+const UH_CAMPUS_CODES_SET = new Set(["MAN", "HIL", "WOA", "HAW", "HON", "KAP", "KAU", "LEE", "MAU", "WIN", "EXT"]);
 const NON_COURSE_ALPHA_SET = new Set([
-  "MAN", "HIL", "WOA", "HAW", "HON", "KAP", "KAU", "LEE", "MAU", "WIN",
+  "MAN", "HIL", "WOA", "HAW", "HON", "KAP", "KAU", "LEE", "MAU", "WIN", "EXT",
   "UHM", "UHH", "UHWO", "UHMC", "HAWCC", "HONCC", "KAPCC", "KAUCC", "LEECC", "WINCC",
   "TBA", "CRN", "WWW", "SYNC", "ASYNC", "ONLINE", "ROOM", "HTTP", "HTTPS"
 ]);
@@ -1134,7 +1134,7 @@ function processSystemOnlineRows(rawRows, divisionMap = null) {
     const courseCategory = hasValidTimes ? "UH Sync" : "UH Async";
     const startDate = r.Section_Start_Date || termMinDate;
     const endDate = r.Section_End_Date || termMaxDate;
-    const ptrm = normalizePartOfTermCode("", startDate, endDate);
+    const ptrm = normalizePartOfTermCode(r.Part_Of_Term_Code || "", startDate, endDate);
 
     const hasMultiSec = (sectionsPerCampusCourse.get(`${r.Campus}||${r.Base_Course}`)?.size || 0) > 1;
     const courseDisplay = hasMultiSec && r.Section ? `${r.Base_Course} (${r.Section})` : r.Base_Course;
@@ -1209,8 +1209,10 @@ function parseUhOnlineJsonPayload(payload, termCode) {
 
   const extractStringField = (obj, keys) => {
     for (const k of keys) {
-      if (obj[k] !== undefined && obj[k] !== null && String(obj[k]).trim() !== "") {
-        return String(obj[k]).trim();
+      const val = obj[k];
+      if (val !== undefined && val !== null && typeof val !== "boolean" && typeof val !== "object") {
+        const s = String(val).trim();
+        if (s !== "") return s;
       }
     }
     return "";
@@ -1222,7 +1224,7 @@ function parseUhOnlineJsonPayload(payload, termCode) {
     if (first || last) return formatInstructorLastFirst(first, last) || "TBA";
 
     const rawInst =
-      obj.instructor ?? obj.instructors ?? obj.faculty ??
+      obj.ins ?? obj.instructor ?? obj.instructors ?? obj.faculty ??
       obj.primaryInstructor ?? obj.primary_instructor ?? obj.instructor_name ?? obj.teacher ?? "";
     if (Array.isArray(rawInst)) {
       const names = rawInst
@@ -1239,7 +1241,7 @@ function parseUhOnlineJsonPayload(payload, termCode) {
         .filter(n => n && n !== "TBA");
       return names.length > 0 ? [...new Set(names)].join(" | ") : "TBA";
     }
-    return normalizeSystemInstructor(String(rawInst || ""));
+    return normalizeSystemInstructor(typeof rawInst === "boolean" ? "" : String(rawInst || ""));
   };
 
   const visitNode = (node, inheritedCampus = "") => {
@@ -1253,7 +1255,7 @@ function parseUhOnlineJsonPayload(payload, termCode) {
     }
 
     const rawCampus = extractStringField(node, [
-      "campus", "camp", "campusCode", "campus_code", "campCode", "ssbsectCampCode",
+      "cam", "campus", "camp", "campusCode", "campus_code", "campCode", "ssbsectCampCode",
       "institution", "inst", "instCode", "inst_code", "institution_code",
       "college", "collegeCode", "campus_name", "homeCampus", "offeringCampus", "site"
     ]);
@@ -1265,7 +1267,7 @@ function parseUhOnlineJsonPayload(payload, termCode) {
       "crn", "CRN", "ssbsectCrn", "crn_numb", "course_crn", "section_crn",
       "courseReferenceNumber", "classNumber"
     ]);
-    const crnMatch = crnRaw.match(/\b(\d{5})\b/);
+    const crnMatch = crnRaw.match(/\b(\d{4,5})\b/);
 
     const subjRaw = extractStringField(node, [
       "subject", "subj", "subjCode", "subj_code", "subject_code",
@@ -1273,10 +1275,10 @@ function parseUhOnlineJsonPayload(payload, termCode) {
     ]).toUpperCase();
     const numRaw = extractStringField(node, [
       "courseNumber", "course_number", "course_num", "crseNumb", "crse_numb",
-      "crseNum", "crse_num", "crse", "number", "ssbsectCrseNumb"
+      "crseNum", "crse_num", "number", "ssbsectCrseNumb"
     ]).toUpperCase();
     const combinedCourseRaw = extractStringField(node, [
-      "course", "courseCode", "course_code", "courseName", "course_name", "classCode", "code"
+      "crse", "course", "courseCode", "course_code", "courseName", "course_name", "classCode", "code"
     ]);
 
     let parsedCrs = null;
@@ -1308,15 +1310,26 @@ function parseUhOnlineJsonPayload(payload, termCode) {
         "enrollment", "enrolled", "enrl", "currEnroll", "curr_enroll", "currentEnrollment", "seatsTaken"
       ]);
       const openStr = extractStringField(node, [
-        "openSeats", "open_seats", "seatsAvail", "seats_avail", "avail_seats", "available", "avail", "remaining", "open"
+        "seat", "seats", "openSeats", "open_seats", "seatsAvail", "seats_avail", "avail_seats", "available", "avail", "remaining", "open"
       ]);
       const maxStr = extractStringField(node, [
         "maxCap", "max_cap", "maxEnrl", "max_enrl", "maxEnrollment", "capacity", "cap"
       ]);
 
-      const enrollment = /^-?\d+$/.test(enrlStr) ? Number(enrlStr) : "";
-      const openSeats = /^-?\d+$/.test(openStr) ? Number(openStr) : "";
-      const maxCap = /^-?\d+$/.test(maxStr) ? Number(maxStr) : "";
+      let enrollment = /^-?\d+$/.test(enrlStr) ? Number(enrlStr) : "";
+      let openSeats = "";
+      let maxCap = /^-?\d+$/.test(maxStr) ? Number(maxStr) : "";
+
+      const seatRatioMatch = openStr.match(/^(-?\d+)\s*(?:\/|of)\s*(\d+)$/i);
+      if (seatRatioMatch) {
+        openSeats = Number(seatRatioMatch[1]);
+        if (maxCap === "") maxCap = Number(seatRatioMatch[2]);
+        if (enrollment === "" && maxCap !== "") {
+          enrollment = Math.max(0, Number(maxCap) - openSeats);
+        }
+      } else if (/^-?\d+$/.test(openStr)) {
+        openSeats = Number(openStr);
+      }
 
       let percentFull = "";
       if (enrollment !== "" && maxCap !== "" && Number(maxCap) > 0) {
@@ -1326,9 +1339,10 @@ function parseUhOnlineJsonPayload(payload, termCode) {
       }
 
       const instructor = extractInstructorField(node);
+      const rawPtrm = extractStringField(node, ["pot", "ptrm", "partOfTerm", "part_of_term", "ptrmCode"]);
 
       const rawAttrs =
-        node.attributes ?? node.attr ?? node.attrs ?? node.attr_code ??
+        node.foc ?? node.attributes ?? node.attr ?? node.attrs ?? node.attr_code ??
         node.focus ?? node.focusAttributes ?? node.focus_attributes ?? node.genEd ?? node.gen_ed ?? "";
       const attrList = Array.isArray(rawAttrs)
         ? rawAttrs.map(a => String(typeof a === "object" ? (a.code ?? a.attrCode ?? a.attr_code ?? a.name ?? "") : a).trim().toUpperCase()).filter(Boolean)
@@ -1341,12 +1355,12 @@ function parseUhOnlineJsonPayload(payload, termCode) {
 
       for (const m of meetingObjs) {
         if (!m || typeof m !== "object") continue;
-        const mDays = extractMeetingDays(m) || extractStringField(m, ["days", "day", "meet_days", "meetingDays", "meeting_days"]);
-        const mBegin = extractStringField(m, ["beginTime", "startTime", "start_time", "begin_time"]);
-        const mEnd = extractStringField(m, ["endTime", "end_time"]);
-        const mTimeRange = extractStringField(m, ["time", "times", "meetingTime", "meeting_time"]);
-        const mDateRange = extractStringField(m, ["dates", "dateRange", "date_range"]);
-        const mSched = extractStringField(m, ["schedule", "meeting", "deliveryMode", "delivery_mode", "instructionMode", "modality"]);
+        const mDays = extractMeetingDays(m) || extractStringField(m, ["days", "day", "meet_days", "meetingDays", "meeting_days", "dy"]);
+        const mBegin = extractStringField(m, ["beginTime", "startTime", "start_time", "begin_time", "start", "beg"]);
+        const mEnd = extractStringField(m, ["endTime", "end_time", "end"]);
+        const mTimeRange = extractStringField(m, ["time", "times", "meetingTime", "meeting_time", "tm", "tme", "tim", "hrs"]);
+        const mDateRange = extractStringField(m, ["dates", "dateRange", "date_range", "dte", "dt"]);
+        const mSched = extractStringField(m, ["schedule", "meeting", "deliveryMode", "delivery_mode", "instructionMode", "modality", "im"]);
 
         const directStart = parseBannerDate(extractStringField(m, ["startDate", "sectionStartDate", "start_date", "section_start_date"]));
         const directEnd = parseBannerDate(extractStringField(m, ["endDate", "sectionEndDate", "end_date", "section_end_date"]));
@@ -1381,6 +1395,7 @@ function parseUhOnlineJsonPayload(payload, termCode) {
             Days: mtg.days,
             Begin_Time: mtg.beginTime,
             End_Time: mtg.endTime,
+            Part_Of_Term_Code: rawPtrm,
             Section_Start_Date: mtg.startDate || directStart,
             Section_End_Date: mtg.endDate || directEnd,
             Instructor: instructor,
@@ -1427,7 +1442,7 @@ function resolveSemesterParamsFromUhOnline(semestersPayload, semestersRawText, t
       });
       if (matchesTarget) {
         for (const [k, v] of entries) {
-          if (v !== null && v !== undefined && typeof v !== "object") {
+          if (v !== null && v !== undefined && typeof v !== "object" && typeof v !== "boolean") {
             const valStr = String(v).trim();
             if (valStr && valStr.length <= 40) candidates.add(valStr);
           }
