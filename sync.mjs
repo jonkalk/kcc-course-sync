@@ -584,7 +584,8 @@ function parseUhOnlineScheduleText(rawSched, rawDaysCol, rawTimeCol, rawDatesCol
       const tRaw = timeLines[i] ?? timeLines[0] ?? "";
       const dtRaw = dateLines[i] ?? dateLines[0] ?? "";
 
-      const daysClean = dRaw.toUpperCase().replace(/[^MTWRFSU]/g, "");
+      const isTbaDays = /^(?:TBA|ASYNC|ONLINE|ARR|NONE|NA|N\/A)$/i.test(dRaw.trim());
+      const daysClean = isTbaDays ? "TBA" : dRaw.toUpperCase().replace(/[^MTWRFSU]/g, "");
       const tMatch = tRaw.match(/(\d{1,2}:\d{2}|\d{3,4})\s*([ap]m?)?\s*[-–—to]+\s*(\d{1,2}:\d{2}|\d{3,4})\s*([ap]m?)?/i);
       let beginTime = "";
       let endTime = "";
@@ -1216,20 +1217,22 @@ function parseUhOnlineJsonPayload(payload, termCode) {
   };
 
   const extractInstructorField = obj => {
-    const first = extractStringField(obj, ["spridenFirstName", "firstName", "instructorFirstName"]);
-    const last = extractStringField(obj, ["spridenLastName", "lastName", "instructorLastName"]);
+    const first = extractStringField(obj, ["spridenFirstName", "firstName", "first_name", "instructorFirstName"]);
+    const last = extractStringField(obj, ["spridenLastName", "lastName", "last_name", "instructorLastName"]);
     if (first || last) return formatInstructorLastFirst(first, last) || "TBA";
 
-    const rawInst = obj.instructor ?? obj.instructors ?? obj.faculty ?? obj.primaryInstructor ?? obj.teacher ?? "";
+    const rawInst =
+      obj.instructor ?? obj.instructors ?? obj.faculty ??
+      obj.primaryInstructor ?? obj.primary_instructor ?? obj.instructor_name ?? obj.teacher ?? "";
     if (Array.isArray(rawInst)) {
       const names = rawInst
         .map(entry => {
           if (!entry) return "";
           if (typeof entry === "object") {
-            const f = entry.firstName ?? entry.spridenFirstName ?? "";
-            const l = entry.lastName ?? entry.spridenLastName ?? "";
+            const f = entry.firstName ?? entry.first_name ?? entry.spridenFirstName ?? "";
+            const l = entry.lastName ?? entry.last_name ?? entry.spridenLastName ?? "";
             if (f || l) return formatInstructorLastFirst(f, l);
-            return normalizeSystemInstructor(entry.name ?? entry.fullName ?? "");
+            return normalizeSystemInstructor(entry.name ?? entry.fullName ?? entry.full_name ?? "");
           }
           return normalizeSystemInstructor(String(entry));
         })
@@ -1250,27 +1253,30 @@ function parseUhOnlineJsonPayload(payload, termCode) {
     }
 
     const rawCampus = extractStringField(node, [
-      "campus", "campusCode", "campCode", "ssbsectCampCode",
-      "institution", "inst", "instCode", "college", "collegeCode",
-      "homeCampus", "offeringCampus"
+      "campus", "camp", "campusCode", "campus_code", "campCode", "ssbsectCampCode",
+      "institution", "inst", "instCode", "inst_code", "institution_code",
+      "college", "collegeCode", "campus_name", "homeCampus", "offeringCampus", "site"
     ]);
     const detectedCampus = rawCampus
       ? (normalizeUhCampusCode(rawCampus) || detectCampusInHtmlOrText("", rawCampus))
       : inheritedCampus;
 
     const crnRaw = extractStringField(node, [
-      "crn", "CRN", "ssbsectCrn", "courseReferenceNumber", "classNumber"
+      "crn", "CRN", "ssbsectCrn", "crn_numb", "course_crn", "section_crn",
+      "courseReferenceNumber", "classNumber"
     ]);
     const crnMatch = crnRaw.match(/\b(\d{5})\b/);
 
     const subjRaw = extractStringField(node, [
-      "subject", "subj", "subjCode", "ssbsectSubjCode", "courseAlpha", "alpha"
+      "subject", "subj", "subjCode", "subj_code", "subject_code",
+      "ssbsectSubjCode", "courseAlpha", "course_alpha", "alpha"
     ]).toUpperCase();
     const numRaw = extractStringField(node, [
-      "courseNumber", "crseNumb", "crseNum", "crse", "number", "ssbsectCrseNumb"
+      "courseNumber", "course_number", "course_num", "crseNumb", "crse_numb",
+      "crseNum", "crse_num", "crse", "number", "ssbsectCrseNumb"
     ]).toUpperCase();
     const combinedCourseRaw = extractStringField(node, [
-      "course", "courseCode", "courseName", "classCode", "code"
+      "course", "courseCode", "course_code", "courseName", "course_name", "classCode", "code"
     ]);
 
     let parsedCrs = null;
@@ -1290,22 +1296,22 @@ function parseUhOnlineJsonPayload(payload, termCode) {
 
       const crn = crnMatch[1];
       const section = extractStringField(node, [
-        "section", "sec", "seqNumb", "ssbsectSeqNumb", "sectionNumber"
+        "section", "sec", "seqNumb", "seq_numb", "ssbsectSeqNumb", "sectionNumber", "section_numb"
       ]) || parsedCrs.sectionFromCode || "";
 
       const creditsStr = extractStringField(node, [
-        "credits", "creditHours", "creditHrLow", "cr", "units"
+        "credits", "creditHours", "credit_hours", "creditHrLow", "credit_hr_low", "cr", "cred", "units"
       ]);
       const credits = creditsStr ? (parseFloat(creditsStr) || 0) : 0;
 
       const enrlStr = extractStringField(node, [
-        "enrollment", "enrolled", "enrl", "currEnroll", "currentEnrollment", "seatsTaken"
+        "enrollment", "enrolled", "enrl", "currEnroll", "curr_enroll", "currentEnrollment", "seatsTaken"
       ]);
       const openStr = extractStringField(node, [
-        "openSeats", "seatsAvail", "available", "avail", "remaining", "open"
+        "openSeats", "open_seats", "seatsAvail", "seats_avail", "avail_seats", "available", "avail", "remaining", "open"
       ]);
       const maxStr = extractStringField(node, [
-        "maxCap", "maxEnrl", "maxEnrollment", "capacity", "cap"
+        "maxCap", "max_cap", "maxEnrl", "max_enrl", "maxEnrollment", "capacity", "cap"
       ]);
 
       const enrollment = /^-?\d+$/.test(enrlStr) ? Number(enrlStr) : "";
@@ -1321,9 +1327,11 @@ function parseUhOnlineJsonPayload(payload, termCode) {
 
       const instructor = extractInstructorField(node);
 
-      const rawAttrs = node.attributes ?? node.attr ?? node.attrs ?? node.focus ?? node.focusAttributes ?? node.genEd ?? "";
+      const rawAttrs =
+        node.attributes ?? node.attr ?? node.attrs ?? node.attr_code ??
+        node.focus ?? node.focusAttributes ?? node.focus_attributes ?? node.genEd ?? node.gen_ed ?? "";
       const attrList = Array.isArray(rawAttrs)
-        ? rawAttrs.map(a => String(typeof a === "object" ? (a.code ?? a.attrCode ?? a.name ?? "") : a).trim().toUpperCase()).filter(Boolean)
+        ? rawAttrs.map(a => String(typeof a === "object" ? (a.code ?? a.attrCode ?? a.attr_code ?? a.name ?? "") : a).trim().toUpperCase()).filter(Boolean)
         : String(rawAttrs || "").split(/[:;,\s]+/).map(s => s.trim().toUpperCase()).filter(Boolean);
       const attributes = [...new Set(attrList)].join(":");
 
@@ -1333,19 +1341,22 @@ function parseUhOnlineJsonPayload(payload, termCode) {
 
       for (const m of meetingObjs) {
         if (!m || typeof m !== "object") continue;
-        const mDays = extractMeetingDays(m) || extractStringField(m, ["days", "day", "meetingDays"]);
+        const mDays = extractMeetingDays(m) || extractStringField(m, ["days", "day", "meet_days", "meetingDays", "meeting_days"]);
         const mBegin = extractStringField(m, ["beginTime", "startTime", "start_time", "begin_time"]);
         const mEnd = extractStringField(m, ["endTime", "end_time"]);
-        const mTimeRange = extractStringField(m, ["time", "times", "meetingTime"]);
-        const mDateRange = extractStringField(m, ["dates", "dateRange"]);
-        const mSched = extractStringField(m, ["schedule", "meeting", "deliveryMode", "instructionMode", "modality"]);
+        const mTimeRange = extractStringField(m, ["time", "times", "meetingTime", "meeting_time"]);
+        const mDateRange = extractStringField(m, ["dates", "dateRange", "date_range"]);
+        const mSched = extractStringField(m, ["schedule", "meeting", "deliveryMode", "delivery_mode", "instructionMode", "modality"]);
 
-        const directStart = parseBannerDate(extractStringField(m, ["startDate", "sectionStartDate", "start_date"]));
-        const directEnd = parseBannerDate(extractStringField(m, ["endDate", "sectionEndDate", "end_date"]));
+        const directStart = parseBannerDate(extractStringField(m, ["startDate", "sectionStartDate", "start_date", "section_start_date"]));
+        const directEnd = parseBannerDate(extractStringField(m, ["endDate", "sectionEndDate", "end_date", "section_end_date"]));
+
+        const isTbaDays = /^(?:TBA|ASYNC|ONLINE|ARR|NONE|NA|N\/A)$/i.test(mDays.trim());
+        const cleanedDays = isTbaDays ? "TBA" : mDays.toUpperCase().replace(/[^MTWRFSU]/g, "");
 
         const parsedMeetings = (mBegin || mEnd || mDays)
           ? [{
-              days: mDays.toUpperCase().replace(/[^MTWRFSU]/g, "") || (/TBA/i.test(mDays) ? "TBA" : ""),
+              days: cleanedDays,
               beginTime: mBegin,
               endTime: mEnd,
               startDate: directStart,
@@ -1393,176 +1404,124 @@ function parseUhOnlineJsonPayload(payload, termCode) {
   return rawRecords;
 }
 
-function discoverUhOnlineApiFromBundle(bundleJs, basePageUrl, termCode) {
-  const discoveredUrls = new Set();
-  const diagnosticHints = new Set();
+function resolveSemesterParamsFromUhOnline(semestersPayload, semestersRawText, termCode) {
+  const semLabel = bannerTermToLabel(termCode);
+  const candidates = new Set([String(termCode)]);
 
-  const resolveCandidate = rawPath => {
-    const cleaned = String(rawPath || "").trim().replace(/^["'`]|["'`]$/g, "");
-    if (!cleaned) return "";
-    if (/^https?:\/\/(?:www\.)?(?:w3\.org|reactjs\.org|fb\.me|schema\.org|mozilla\.org|github\.com|google\.com|googleapis\.com|youtube\.com|twitter\.com|facebook\.com|instagram\.com)/i.test(cleaned)) {
-      return "";
+  const collectMatchingValues = node => {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      node.forEach(collectMatchingValues);
+      return;
     }
-    try {
-      return new URL(cleaned, basePageUrl).toString();
-    } catch (_) {
-      return "";
+    if (typeof node === "object") {
+      const entries = Object.entries(node);
+      const matchesTarget = entries.some(([k, v]) => {
+        const valStr = String(v ?? "").trim();
+        return (
+          valStr === String(termCode) ||
+          valStr.toLowerCase() === semLabel.toLowerCase() ||
+          canonicalSemesterKey(valStr) === String(termCode) ||
+          canonicalSemesterKey(k) === String(termCode)
+        );
+      });
+      if (matchesTarget) {
+        for (const [k, v] of entries) {
+          if (v !== null && v !== undefined && typeof v !== "object") {
+            const valStr = String(v).trim();
+            if (valStr && valStr.length <= 40) candidates.add(valStr);
+          }
+          if (k && canonicalSemesterKey(k) === String(termCode)) {
+            candidates.add(k);
+          }
+        }
+      }
+      entries.forEach(([, v]) => {
+        if (v && typeof v === "object") collectMatchingValues(v);
+      });
     }
   };
 
-  // 1. Extract literal paths and full URLs in bundle.js
-  for (const m of bundleJs.matchAll(/["'`]((?:https?:\/\/[^"'`\s\\<>)+]+)|(?:\/(?:courses|api|uhdad|crseavail|data|v1|v2)\/[^"'`\s\\<>)+]*))["'`]/gi)) {
-    const raw = m[1];
-    if (/\.(?:js|css|png|jpg|jpeg|svg|gif|ico|woff2?|ttf|map)(?:$|\?)/i.test(raw)) continue;
-    diagnosticHints.add(raw.slice(0, 120));
-    const resolved = resolveCandidate(raw);
-    if (resolved) discoveredUrls.add(resolved);
+  if (semestersPayload) {
+    collectMatchingValues(semestersPayload);
   }
 
-  // 2. Extract JS template literals (e.g. `/courses/api/${term}/${campus}/${subject}`)
-  for (const m of bundleJs.matchAll(/`([^`\\]*(?:\/(?:courses|api|uhdad|crseavail|data|sections|offerings|classes|search)[^`\\]*))`/gi)) {
-    const tpl = m[1];
-    diagnosticHints.add(("`" + tpl + "`").slice(0, 140));
-    let subIdx = 0;
-    const filled = tpl.replace(/\$\{([^}]+)\}/g, (_, expr) => {
-      subIdx++;
-      const e = expr.toLowerCase();
-      if (e.includes("term") || e.includes("sem")) return encodeURIComponent(termCode);
-      if (e.includes("camp") || e.includes("inst")) return "ALL";
-      if (e.includes("subj") || e.includes("alpha")) return "ALL";
-      if (subIdx === 1) return encodeURIComponent(termCode);
-      return "ALL";
-    });
-    const resolved = resolveCandidate(filled);
-    if (resolved) discoveredUrls.add(resolved);
+  // Also add common slug forms as fallback
+  const [season, yr] = semLabel.split(" ");
+  if (season && yr) {
+    candidates.add(`${season.toLowerCase()}-${yr}`);
+    candidates.add(`${yr}-${season.toLowerCase()}`);
+    candidates.add(semLabel);
   }
 
-  // 3. Extract string-concatenated URL prefixes (e.g. "/courses/api/courses/" + e)
-  for (const m of bundleJs.matchAll(/["'`](\/(?:courses|api|uhdad|crseavail|data)\/[a-zA-Z0-9_/-]+)["'`]\s*\+/gi)) {
-    const prefix = m[1];
-    diagnosticHints.add(`${prefix} + ...`);
-    const base = prefix.endsWith("/") ? prefix : `${prefix}/`;
-    const r1 = resolveCandidate(`${base}${encodeURIComponent(termCode)}/ALL/ALL`);
-    const r2 = resolveCandidate(`${base}${encodeURIComponent(termCode)}`);
-    if (r1) discoveredUrls.add(r1);
-    if (r2) discoveredUrls.add(r2);
-  }
-
-  // 4. Extract fetch(...) call context for diagnostics
-  for (const m of bundleJs.matchAll(/\bfetch\s*\(([^)]{1,140})\)/g)) {
-    diagnosticHints.add(`fetch(${m[1].replace(/\s+/g, " ").trim()})`);
-  }
-
-  // 5. Standard UH Online SPA API routes
-  for (const fallbackUrl of [
-    `https://www.uhonline.hawaii.edu/courses/api/${encodeURIComponent(termCode)}/ALL/ALL`,
-    `https://www.uhonline.hawaii.edu/courses/api/courses/${encodeURIComponent(termCode)}/ALL/ALL`,
-    `https://www.uhonline.hawaii.edu/courses/api/courses?term=${encodeURIComponent(termCode)}&campus=ALL&subject=ALL`,
-    `https://www.uhonline.hawaii.edu/api/courses/${encodeURIComponent(termCode)}/ALL/ALL`,
-    `https://www.uhonline.hawaii.edu/api/courses?term=${encodeURIComponent(termCode)}&campus=ALL&subject=ALL`
-  ]) {
-    discoveredUrls.add(fallbackUrl);
-  }
-
-  return {
-    candidateApiUrls: [...discoveredUrls],
-    diagnosticHints: [...diagnosticHints].slice(0, 15)
-  };
+  return [...candidates];
 }
 
 async function fetchUhOnlineTermRows(termCode, divisionMap = null) {
-  const shellUrl = `${UH_ONLINE_BASE_URL}/?term=${encodeURIComponent(termCode)}&campus=ALL&subject=ALL`;
-  const shellRes = await httpsGetWithRetry(
-    shellUrl,
-    { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
-    2,
-    25000
-  );
+  const apiBase = `${UH_ONLINE_BASE_URL}/api`;
+  const reqHeaders = {
+    Accept: "application/json, text/plain, */*",
+    Referer: `${UH_ONLINE_BASE_URL}/`,
+    "X-Requested-With": "XMLHttpRequest"
+  };
 
-  const finalShellUrl = shellRes.finalUrl || shellUrl;
-  const shellHtml = shellRes.text || "";
-
-  // Check if server directly returned HTML rows
-  if (shellRes.ok) {
-    const directHtmlRows = parseUhOnlineHtml(shellHtml, termCode);
-    if (directHtmlRows.length > 0) {
-      return processSystemOnlineRows(directHtmlRows, divisionMap);
-    }
-  }
-
-  // Locate SPA script bundle (e.g., /courses/bundle.js) and extract API endpoints
-  const scriptMatch = shellHtml.match(/<script\b[^>]*src=["']([^"']*bundle[^"']*\.js[^"']*)["']/i) ||
-                      shellHtml.match(/<script\b[^>]*src=["']([^"']+\.js[^"']*)["']/i);
-  const bundleUrl = scriptMatch
-    ? new URL(scriptMatch[1], finalShellUrl).toString()
-    : "https://www.uhonline.hawaii.edu/courses/bundle.js";
-
-  let bundleJs = "";
+  let semestersRawText = "";
+  let semestersPayload = null;
   try {
-    const bundleRes = await httpsGetWithRetry(
-      bundleUrl,
-      { Accept: "*/*", Referer: finalShellUrl },
-      2,
-      25000
-    );
-    if (bundleRes.ok) bundleJs = bundleRes.text || "";
-  } catch (err) {
-    console.warn(`UH Online bundle fetch note (${bundleUrl}): ${formatFetchError(err)}`);
-  }
-
-  const { candidateApiUrls, diagnosticHints } = discoverUhOnlineApiFromBundle(bundleJs, finalShellUrl, termCode);
-  const testedSummaries = [];
-
-  for (const apiUrl of candidateApiUrls) {
-    if (apiUrl === finalShellUrl || apiUrl === bundleUrl) continue;
-    try {
-      const apiRes = await httpsGetWithRetry(
-        apiUrl,
-        {
-          Accept: "application/json, text/plain, */*",
-          Referer: finalShellUrl,
-          "X-Requested-With": "XMLHttpRequest"
-        },
-        1,
-        20000
-      );
-
-      const body = (apiRes.text || "").trim();
-      if (!apiRes.ok || !body) {
-        testedSummaries.push(`${apiRes.status}:${apiUrl}`);
-        continue;
-      }
-
-      if (body.startsWith("{") || body.startsWith("[")) {
-        try {
-          const parsedJson = JSON.parse(body);
-          const jsonRows = parseUhOnlineJsonPayload(parsedJson, termCode);
-          if (jsonRows.length > 0) {
-            return processSystemOnlineRows(jsonRows, divisionMap);
-          }
-          testedSummaries.push(`200-json(0rows,bytes=${body.length}):${apiUrl}`);
-        } catch (_) {
-          testedSummaries.push(`200-badjson:${apiUrl}`);
-        }
-      } else {
-        const htmlRows = parseUhOnlineHtml(body, termCode);
-        if (htmlRows.length > 0) {
-          return processSystemOnlineRows(htmlRows, divisionMap);
-        }
-        testedSummaries.push(`200-html(bytes=${body.length}):${apiUrl}`);
-      }
-    } catch (err) {
-      testedSummaries.push(`err:${apiUrl}`);
+    const semRes = await httpsGetWithRetry(`${apiBase}/semesters.php`, reqHeaders, 2, 20000);
+    if (semRes.ok && semRes.text) {
+      semestersRawText = semRes.text.trim();
+      semestersPayload = JSON.parse(semestersRawText);
     }
+  } catch (err) {
+    console.warn(`UH Online semesters.php note: ${formatFetchError(err)}`);
   }
 
-  console.log(
-    `UH Online bundle diagnostic (${termCode}): bundleBytes=${bundleJs.length}, ` +
-    `hints=[${diagnosticHints.join(" | ")}], ` +
-    `tested=[${testedSummaries.slice(0, 8).join(" | ")}]`
-  );
+  const semParams = resolveSemesterParamsFromUhOnline(semestersPayload, semestersRawText, termCode);
+  const endpoints = ["course-list.php", "course-list-5wks.php"];
+  const combinedRawRecords = [];
+  const diagnosticNotes = [];
 
-  return [];
+  for (const semParam of semParams) {
+    let matchedThisParam = false;
+
+    for (const ep of endpoints) {
+      const url = `${apiBase}/${ep}?semester=${encodeURIComponent(semParam)}`;
+      try {
+        const res = await httpsGetWithRetry(url, reqHeaders, 1, 25000);
+        const body = (res.text || "").trim();
+        if (!res.ok || !body) {
+          diagnosticNotes.push(`${ep}?semester=${semParam} -> HTTP ${res.status}`);
+          continue;
+        }
+
+        const parsed = JSON.parse(body);
+        const rows = parseUhOnlineJsonPayload(parsed, termCode);
+        if (rows.length > 0) {
+          combinedRawRecords.push(...rows);
+          matchedThisParam = true;
+        } else {
+          const list = unwrapList(parsed);
+          const sample = list[0] ? JSON.stringify(list[0]).slice(0, 350) : body.slice(0, 350);
+          diagnosticNotes.push(`${ep}?semester=${semParam} -> 0 rows (items=${list.length}, sample=${sample})`);
+        }
+      } catch (err) {
+        diagnosticNotes.push(`${ep}?semester=${semParam} -> ${formatFetchError(err)}`);
+      }
+    }
+
+    if (matchedThisParam) break;
+  }
+
+  if (combinedRawRecords.length === 0) {
+    console.log(
+      `UH Online API diagnostic (${termCode}): semesters.php=${semestersRawText || "empty"} | ` +
+      diagnosticNotes.slice(0, 4).join(" | ")
+    );
+    return [];
+  }
+
+  return processSystemOnlineRows(combinedRawRecords, divisionMap);
 }
 
 // ==============================================================================
